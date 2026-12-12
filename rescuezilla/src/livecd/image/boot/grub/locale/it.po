@@ -1,0 +1,39 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the PACKAGE package.
+# AlexTux87, 2020.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE VERSION\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2020-05-27 14:12+0930\n"
+"PO-Revision-Date: 2023-01-19 18:50+0000\n"
+"Last-Translator: Pierfrancesco Passerini <p.passerini@gmail.com>\n"
+"Language-Team: Italian <https://hosted.weblate.org/projects/rescuezilla/"
+"grub-boot/it/>\n"
+"Language: it\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=n != 1;\n"
+"X-Generator: Weblate 4.15.1\n"
+
+msgid "Start Rescuezilla"
+msgstr "Avvia Rescuezilla"
+
+msgid "Graphical fallback mode"
+msgstr "Modalità video alternativa"
+
+msgid "Load USB into RAM"
+msgstr "Carica Rescuezilla in RAM"
+
+msgid "Check USB for defects"
+msgstr "Verifica dispositivo"
+
+msgid "Enter BIOS Setup"
+msgstr "Accedi alle impostazioni del BIOS"
+
+msgid "Memory test"
+msgstr "Verifica della RAM"
+

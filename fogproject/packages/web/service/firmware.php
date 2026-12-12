@@ -1,0 +1,135 @@
+<?php
+/**
+ * FOS reports the firmware inventory of a host.
+ *
+ * PHP version 7.4+
+ *
+ * @category Firmware_Report
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+use FOG\Base\FOGBase;
+use FOG\Base\FOGCore;
+use FOG\Items\HostFirmware;
+use FOG\Managers\HostFirmwareManager;
+use FOG\Net\ReportToken;
+
+/**
+ * FOS reports the firmware inventory of a host.
+ *
+ * The Firmware Inventory task makes FOS run `fwupdtool get-devices --json`
+ * and post the output here, base64 encoded in the `firmware` field. An
+ * accepted report replaces the firmware rows of the host. The host page
+ * shows them. The Firmware Update task and the Secure Boot dbx Update task
+ * post the same report after they flash, so the page shows the new versions
+ * (#2465, #2489).
+ *
+ * ADVISORY, like every other machine entry point. Nothing reads a row as a
+ * security control. It is still narrowed: the caller must name the MAC of a
+ * registered host, that host must have a Firmware Inventory, a Firmware
+ * Update or a Secure Boot dbx Update task that has checked in, the body
+ * must fit HostFirmware::MAX_BODY, and it must hold a device list. The
+ * rules are in HostFirmware::refusal(), so a test can drive them without a
+ * database. The post must also carry the report token of the host's task
+ * (ReportToken::refusal(), #2549), checked inside refusal(). The host id
+ * comes from the row the server resolved for the MAC. A posted host id or
+ * date is never read.
+ *
+ * A Firmware Update post may carry a `Releases` list for each device, the
+ * releases FOS was offered. They replace the host's firmwareOffer rows in the
+ * same transaction as the device rows (#2457, phase 3).
+ *
+ * The answer is exactly `##` on every path. The status is 200 on every path
+ * but one: stored, refused, an exception, an unknown MAC. A post with no
+ * valid report token gets 403. A refusal is silent and writes no log line,
+ * like diskhealth.php. Only an exception is logged.
+ *
+ * @category Firmware_Report
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+/*
+ * A machine entry point: the caller is FOS, which cannot present a
+ * credential. Declared per file -- see Authorization::_hasNoPrincipal().
+ */
+define('FOG_MACHINE_REQUEST', true);
+
+// Everything the request prints is held back, and the answer is sent from
+// the shutdown function, as in diskhealth.php. The status is 200 except for
+// a post with no valid report token, which is 403.
+$status = 200;
+ob_start();
+register_shutdown_function(
+    function () use (&$status) {
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+        header_remove();
+        http_response_code($status);
+        header('Content-type: text/plain');
+        echo '##';
+    }
+);
+
+try {
+    require '../commons/base.inc.php';
+
+    // Read raw, as inventory.php reads memserials: the request decoder
+    // HTML-escapes what it decodes, which would alter the device text.
+    $raw = (string)filter_input(INPUT_POST, 'firmware');
+    // A field longer than the base64 form of the largest body is refused
+    // before it is decoded, so a huge post costs no decode and no copy.
+    $body = strlen($raw) > HostFirmware::MAX_RAW
+        ? false
+        : base64_decode(str_replace(' ', '+', $raw), true);
+
+    FOGCore::getHostItem(
+        false,
+        false,
+        true,
+        false,
+        false,
+        (string)filter_input(INPUT_POST, 'mac')
+    );
+    $Host = FOGBase::$Host;
+
+    $rows = [];
+    $offers = null;
+    // A refusal is silent: no log line, no body. The report token of the
+    // host's task (#2549) is checked inside refusal(): a post with none, or
+    // a wrong one, is answered with 403. An undecodable body is passed on as
+    // an empty one, so the token is still checked first.
+    $reason = HostFirmware::refusal(
+        $Host,
+        false === $body ? '' : $body,
+        $rows,
+        ReportToken::posted(),
+        $offers
+    );
+    if ('' !== $reason && HostFirmware::isCredentialRefusal($reason)) {
+        $status = 403;
+    } elseif (false === $body) {
+        $reason = 'The report is not base64';
+    }
+    if ('' === $reason) {
+        HostFirmwareManager::replaceForHost(
+            (int)$Host->get('id'),
+            $rows,
+            FOGBase::niceDate()->format('Y-m-d H:i:s'),
+            $offers
+        );
+    }
+} catch (\Throwable $e) {
+    // The ack is sent by the shutdown function above.
+    $line = 'FOG: firmware report failed: ' . $e->getMessage();
+    if (class_exists(FOGBase::class, false)) {
+        FOGBase::logFault($line);
+    } else {
+        error_log($line);
+    }
+}

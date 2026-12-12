@@ -1,0 +1,2353 @@
+<?php
+/**
+ * Displays the storage node information.
+ *
+ * PHP version 7.4+
+ *
+ * @category StorageNodeManagement
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\Pages;
+
+use FOG\Auth\Authorization;
+use FOG\Base\FOGPage;
+use FOG\Items\NodeAddress;
+use FOG\Items\StorageGroup;
+use FOG\Items\StorageNode;
+use FOG\Managers\StorageGroupManager;
+use FOG\Managers\StorageNodeManager;
+use FOG\Net\FOGSSH;
+use FOG\Router\HTTPResponseCodes;
+use FOG\Router\Route;
+use FOG\Util\ImageIntegrity;
+
+/**
+ * Displays the storage node information.
+ *
+ * @category StorageNodeManagement
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+class StorageNodeManagement extends FOGPage
+{
+    /**
+     * The node this works off of.
+     *
+     * @var string
+     */
+    public $node = 'storagenode';
+    /**
+     * Initializes the storage node class.
+     *
+     * @param string $name The name to load this as.
+     *
+     * @return void
+     */
+    public function __construct($name = '')
+    {
+        $this->name = _('Storage Node Management');
+        parent::__construct($this->name);
+        $this->headerData = [
+            _('Storage Node'),
+            _('Storage Group'),
+            _('Enabled'),
+            _('Master Node'),
+            _('Max Clients')
+        ];
+        $this->attributes = [
+            [],
+            [],
+            [],
+            [],
+            []
+        ];
+    }
+    /**
+     * Builds the create-form fields (shared by add() and addModal()).
+     *
+     * @return array
+     */
+    protected function _addFields()
+    {
+        $storagenode = filter_input(INPUT_POST, 'storagenode');
+        $description = filter_input(INPUT_POST, 'description');
+        $ip = filter_input(INPUT_POST, 'ip');
+        $webroot = filter_input(INPUT_POST, 'webroot') ?:
+            '/fog';
+        $maxClients = (int)filter_input(INPUT_POST, 'maxClients') ?:
+            10;
+        $sshPort = filter_input(INPUT_POST, 'sshport');
+        $ftpPort = filter_input(INPUT_POST, 'ftpport');
+        $isMaster = isset($_POST['isMaster']) ? ' checked' : '';
+        $bandwidth = filter_input(INPUT_POST, 'bandwidth');
+        $imagingBudget = filter_input(INPUT_POST, 'imagingBudget') ?: '0';
+        $storagegroupID = (int)filter_input(INPUT_POST, 'storagegroupID');
+        if (!$storagegroupID) {
+            $storagegroupID = self::minId(Route::getIds('storagegroup', false));
+        }
+        $path = filter_input(INPUT_POST, 'path') ?:
+            '/images/';
+        $ftppath = filter_input(INPUT_POST, 'ftppath') ?:
+            '/images/';
+        $snapinpath = filter_input(INPUT_POST, 'snapinppath') ?:
+            '/opt/fog/snapins/';
+        $sslpath = filter_input(INPUT_POST, 'sslpath') ?:
+            '/opt/fog/pki/client/';
+        $bitrate = filter_input(INPUT_POST, 'bitrate');
+        $helloInterval = (int)filter_input(INPUT_POST, 'helloInterval');
+        $interface = filter_input(INPUT_POST, 'interface');
+        $user = filter_input(INPUT_POST, 'user');
+        $pass = filter_input(INPUT_POST, 'pass');
+        $graphcolor = filter_input(INPUT_POST, 'graphcolor');
+
+        $labelClass = 'col-sm-3 col-form-label';
+
+        return [
+            // Basic information
+            self::makeLabel(
+                $labelClass,
+                'storagenode',
+                _('Storage Node Name')
+            ) => self::makeInput(
+                'form-control storagenodename-input',
+                'storagenode',
+                _('Storage Node Name'),
+                'text',
+                'storagenode',
+                $storagenode,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'description',
+                _('Storage Node Description')
+            ) => self::makeTextarea(
+                'form-control storeagenodedescription-input',
+                'description',
+                _('Storage Node Description'),
+                'description',
+                $description,
+                false
+            ),
+            // Node information
+            self::makeLabel(
+                $labelClass,
+                'storagegroupID',
+                _('Storage Group')
+            ) => (new StorageGroupManager())
+            ->buildSelectBox(
+                $storagegroupID,
+                'storagegroupID'
+            ),
+            self::makeLabel(
+                $labelClass,
+                'ip',
+                _('Storage Node IP')
+            ) => self::makeInput(
+                'form-control storagenodeip-input',
+                'ip',
+                '127.0.0.1',
+                'text',
+                'ip',
+                $ip,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'webroot',
+                _('Storage Node Web Root')
+            ) => self::makeInput(
+                'form-control storagenodewebroot-input',
+                'webroot',
+                '/fog',
+                'text',
+                'webroot',
+                $webroot,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'maxClients',
+                _('Storage Node Max Clients')
+            ) => self::makeInput(
+                'form-control storagenodemaxclients-input',
+                'maxClients',
+                '',
+                'number',
+                'maxClients',
+                $maxClients
+            ),
+            // Per-node ports (forum 18303). Blank or 0 keeps the global
+            // setting, so the help text names which one.
+            self::makeLabel(
+                $labelClass,
+                'sshport',
+                _('SSH Port')
+                . '<br/>('
+                . _('Blank uses the global FOG_SSH_PORT')
+                . ')'
+            ) => self::makeInput(
+                'form-control storagenodesshport-input',
+                'sshport',
+                '',
+                'number',
+                'sshport',
+                $sshPort,
+                false,
+                false,
+                -1,
+                -1,
+                'min="0" max="65535"'
+            ),
+            self::makeLabel(
+                $labelClass,
+                'ftpport',
+                _('FTP Port')
+                . '<br/>('
+                . _('Blank uses the global FOG_FTP_PORT')
+                . ')'
+            ) => self::makeInput(
+                'form-control storagenodeftpport-input',
+                'ftpport',
+                '',
+                'number',
+                'ftpport',
+                $ftpPort,
+                false,
+                false,
+                -1,
+                -1,
+                'min="0" max="65535"'
+            ),
+            // Node Checkboxes
+            self::makeLabel(
+                $labelClass,
+                'isMaster',
+                _('Storage Node Master')
+            ) => self::makeInput(
+                'storagenodeismaster-input',
+                'isMaster',
+                '',
+                'checkbox',
+                'isMaster',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                $isMaster
+            ),
+            self::makeLabel(
+                $labelClass,
+                'isEnabled',
+                _('Storage Node Enabled')
+            ) => self::makeInput(
+                'storagenodeisenabled-input',
+                'isEnabled',
+                '',
+                'checkbox',
+                'isEnabled',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                'checked'
+            ),
+            self::makeLabel(
+                $labelClass,
+                'isGraphEnabled',
+                _('Graph Enabled')
+                . '<br/>('
+                . _('On Dashboard')
+                . ')'
+            ) => self::makeInput(
+                'storagenodeisgraphenabled-input',
+                'isGraphEnabled',
+                '',
+                'checkbox',
+                'isGraphEnabled',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                'checked'
+            ),
+            self::makeLabel(
+                $labelClass,
+                'graphcolor',
+                _('Graph Color')
+                . '<br/>('
+                . _('On Dashboard')
+                . ')'
+            ) => self::makeInput(
+                'jscolor {required:false} {refine: false} '
+                    . 'form-control storagenodecolor-input',
+                'graphcolor',
+                'FFFFFF',
+                'text',
+                'graphcolor',
+                $graphcolor
+            ),
+            // Bandwidth/Network Limiting
+            // Names both roles on purpose. This field drives the dashboard
+            // bandwidth graph (status/bandwidth.php?dev=), and #908 made it
+            // the multicast interface fallback when the routing table
+            // cannot answer. Until then nothing read it, so it drifted --
+            // the reference server had a NIC recorded that no longer
+            // existed. A field whose purpose is stated is a field someone
+            // maintains.
+            self::makeLabel(
+                $labelClass,
+                'interface',
+                _('Network Interface')
+                . '<br/>('
+                . _(
+                    'bandwidth graph, and multicast when the interface '
+                    . 'cannot be derived from the routing table'
+                )
+                . ')'
+            ) => self::makeInput(
+                'form-control storagenodeinterface-input',
+                'interface',
+                'eth0',
+                'text',
+                'interface',
+                $interface
+            ),
+            self::makeLabel(
+                $labelClass,
+                'bandwidth',
+                _('Replication Bandwidth')
+                . '<br/>('
+                . _('Kbps')
+                . ')'
+            ) => self::makeInput(
+                'form-control storagenodebandwidth-input',
+                'bandwidth',
+                '0',
+                'number',
+                'bandwidth',
+                $bandwidth
+            ),
+            // The multicast manager holds a new session until this budget
+            // has room (#2471). 0 uses the link speed the node reports.
+            self::makeLabel(
+                $labelClass,
+                'imagingBudget',
+                _('Imaging Bandwidth Budget (Mbit/s)')
+                . '<br/>('
+                . _(
+                    '0 uses the link speed the node reports. Set a lower '
+                    . 'value to leave room for other traffic.'
+                )
+                . ')'
+            ) => self::makeInput(
+                'form-control storagenodeimagingbudget-input',
+                'imagingBudget',
+                '0',
+                'number',
+                'imagingBudget',
+                $imagingBudget,
+                false,
+                false,
+                -1,
+                -1,
+                'min="0"'
+            ),
+            self::makeLabel(
+                $labelClass,
+                'bitrate',
+                _('Multicast Bitrate')
+            ) => self::makeInput(
+                'form-control storagenodebitrate-input',
+                'bitrate',
+                '100m',
+                'text',
+                'bitrate',
+                $bitrate
+            ),
+            self::makeLabel(
+                $labelClass,
+                'helloInterval',
+                _('Re-Transmit Hello Interval')
+            ) => self::makeInput(
+                'form-control storagenodehellointerval-input',
+                'helloInterval',
+                '300',
+                'number',
+                'helloInterval',
+                $helloInterval
+            ),
+            // Node Path Locations
+            self::makeLabel(
+                $labelClass,
+                'path',
+                _('Storage Node Image Path')
+            ) => self::makeInput(
+                'form-control storagenodeimagepath-input',
+                'path',
+                '/images/',
+                'text',
+                'path',
+                $path,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'ftppath',
+                _('Storage Node FTP Path')
+            ) => self::makeInput(
+                'form-control storagenodeftppath-input',
+                'ftppath',
+                '/images/',
+                'text',
+                'ftppath',
+                $ftppath,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'snapinpath',
+                _('Storage Node Snapin Path')
+            ) => self::makeInput(
+                'form-control storagenodeftppath-input',
+                'snapinpath',
+                '/opt/fog/snapins/',
+                'text',
+                'snapinpath',
+                $snapinpath,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'sslpath',
+                _('Storage Node SSL Path')
+            ) => self::makeInput(
+                'form-control storagenodesslpath-input',
+                'sslpath',
+                '/opt/fog/pki/client/',
+                'text',
+                'sslpath',
+                $sslpath,
+                true
+            ),
+            // The system account FOG signs in as ON the node. Named
+            // "FTP User"/"FTP Password" until now, which described only half
+            // of what it does: the replicators use it for FTP transfers, and
+            // this page's own save-time reachability check uses it for an SSH
+            // login. It is a service account on the node, not a FOG web user,
+            // so it is named for what it is rather than for one protocol.
+            self::makeLabel(
+                $labelClass,
+                'user',
+                _('Node Service Account')
+            ) => self::makeInput(
+                'form-control storagenodeuser-input',
+                'user',
+                'fog',
+                'text',
+                'user',
+                $user,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'pass',
+                _('Node Service Account Password')
+            ) => '<div class="input-group">'
+            . self::makeInput(
+                'form-control storagenodepass-input',
+                'pass',
+                _('Password'),
+                'password',
+                'pass',
+                $pass,
+                true
+            )
+            . '</div>',
+        ];
+    }
+    /**
+     * Page to enable creating a new storage node.
+     *
+     * @return void
+     */
+    public function add()
+    {
+        $this->renderAddForm(
+            'storagenode',
+            _('Create New Storage Node'),
+            'STORAGENODE_ADD_FIELDS',
+            'StorageNode'
+        );
+    }
+    /**
+     * Page to enable creating a new storage node.
+     *
+     * @return void
+     */
+    public function addModal()
+    {
+        $this->renderAddModalForm(
+            'storagenode',
+            'STORAGENODE_ADD_FIELDS',
+            'StorageNode'
+        );
+    }
+    /**
+     * Reads a per-node port from the POST data.
+     *
+     * Blank or 0 returns 0, which stores "use the global setting". Anything
+     * else must be an integer from 1 to 65535.
+     *
+     * @param string $key   The POST field.
+     * @param string $label The field name shown in the error.
+     *
+     * @throws \Exception When the value is not a valid port.
+     *
+     * @return int
+     */
+    private static function _postPort($key, $label)
+    {
+        $port = trim((string)filter_input(INPUT_POST, $key));
+        if ('' === $port || '0' === $port) {
+            return 0;
+        }
+        $port = filter_var(
+            $port,
+            FILTER_VALIDATE_INT,
+            ['options' => ['min_range' => 1, 'max_range' => 65535]]
+        );
+        if (false === $port) {
+            throw new \Exception(
+                sprintf('%s: %s', $label, _('Port must be a whole number from 1 to 65535'))
+            );
+        }
+        return $port;
+    }
+    /**
+     * The posted Imaging Bandwidth Budget, in Mbit/s (#2471).
+     *
+     * @throws \Exception When it is not a whole number of 0 or more.
+     *
+     * @return int Blank is 0: use the link speed the node reports.
+     */
+    private static function _postImagingBudget()
+    {
+        $budget = trim((string)filter_input(INPUT_POST, 'imagingBudget'));
+        if ('' === $budget) {
+            return 0;
+        }
+        // The column is a signed int(11).
+        $budget = filter_var(
+            $budget,
+            FILTER_VALIDATE_INT,
+            ['options' => ['min_range' => 0, 'max_range' => 2147483647]]
+        );
+        if (false === $budget) {
+            throw new \Exception(
+                _('Imaging bandwidth budget must be 0 or more')
+            );
+        }
+        return $budget;
+    }
+    /**
+     * Actually save the new node.
+     *
+     * @return void
+     */
+    public function addPost()
+    {
+        self::checkAuthAndCSRF();
+        header('Content-type: application/json');
+        self::$HookManager->processEvent('STORAGENODE_ADD_POST');
+        // Setup and filter our vars.
+        $storagenode = trim(
+            (string)filter_input(INPUT_POST, 'storagenode')
+        );
+        $ip = trim(
+            (string)filter_input(INPUT_POST, 'ip')
+        );
+        $maxClients = (int)trim(
+            (string)filter_input(INPUT_POST, 'maxClients')
+        );
+        $interface = trim(
+            (string)filter_input(INPUT_POST, 'interface')
+        );
+        $user = trim(
+            (string)filter_input(INPUT_POST, 'user')
+        );
+        $pass = trim(
+            (string)filter_input(INPUT_POST, 'pass')
+        );
+        $bandwidth = trim(
+            (string)filter_input(INPUT_POST, 'bandwidth')
+        );
+        $description = trim(
+            (string)filter_input(INPUT_POST, 'description')
+        );
+        $webroot = trim(
+            (string)filter_input(INPUT_POST, 'webroot')
+        );
+        $isen = (int)isset($_POST['isEnabled']);
+        $isgren = (int)isset($_POST['isGraphEnabled']);
+        $isMaster = (int)isset($_POST['isMaster']);
+        $storagegroupID = (int)trim(
+            (string)filter_input(INPUT_POST, 'storagegroupID')
+        );
+        if (!$storagegroupID) {
+            $storagegroupID = self::minId(Route::getIds('storagegroup', false));
+        }
+        $graphcolor = trim(
+            (string)filter_input(INPUT_POST, 'graphcolor')
+        );
+        $path = trim(
+            (string)filter_input(INPUT_POST, 'path')
+        );
+        $ftppath = trim(
+            (string)filter_input(INPUT_POST, 'ftppath')
+        );
+        $snapinpath = trim(
+            (string)filter_input(INPUT_POST, 'snapinpath')
+        );
+        $sslpath = trim(
+            (string)filter_input(INPUT_POST, 'sslpath')
+        );
+        $bitrate = trim(
+            (string)filter_input(INPUT_POST, 'bitrate')
+        );
+        $helloInterval = (int)trim(
+            (string)filter_input(INPUT_POST, 'helloInterval')
+        );
+
+        $serverFault = false;
+        try {
+            $sshPort = self::_postPort('sshport', _('SSH Port'));
+            $ftpPort = self::_postPort('ftpport', _('FTP Port'));
+            $imagingBudget = self::_postImagingBudget();
+            // The posted ssh port (0 = global setting) for both checks.
+            $testavail = self::$FOGURLRequests->isAvailable($ip, 30, $sshPort);
+            $warning = !array_shift($testavail);
+            if (!$warning) {
+                self::$FOGSSH->username = $user;
+                self::$FOGSSH->password = $pass;
+                self::$FOGSSH->host = $ip;
+                $warning = !self::$FOGSSH->connect('', $sshPort);
+            }
+            $exists = (new StorageNodeManager())
+                ->exists($storagenode);
+            if ($exists) {
+                throw new \Exception(
+                    _('A storage node already exists with this name!')
+                );
+            }
+            if (is_numeric($bandwidth)) {
+                if ($bandwidth < 0) {
+                    throw new \Exception(
+                        _('Bandwidth should be numeric and greater than 0')
+                    );
+                }
+            } else {
+                $bandwidth = '';
+            }
+            $StorageNode = (new StorageNode())
+                ->set('name', $storagenode)
+                ->set('description', $description)
+                ->set('ip', $ip)
+                ->set('webroot', $webroot)
+                ->set('maxClients', $maxClients)
+                ->set('isMaster', $isMaster)
+                ->set('storagegroupID', $storagegroupID)
+                ->set('path', $path)
+                ->set('ftppath', $ftppath)
+                ->set('snapinpath', $snapinpath)
+                ->set('sslpath', $sslpath)
+                ->set('bitrate', $bitrate)
+                ->set('helloInterval', $helloInterval)
+                ->set('interface', $interface)
+                ->set('isGraphEnabled', $isgren)
+                ->set('isEnabled', $isen)
+                ->set('user', $user)
+                ->set('pass', $pass)
+                ->set('bandwidth', $bandwidth)
+                ->set('imagingBudget', $imagingBudget)
+                ->set('sshport', $sshPort)
+                ->set('ftpport', $ftpPort)
+                ->set('graphcolor', $graphcolor);
+            if (!$StorageNode->save()) {
+                $serverFault = true;
+                throw new \Exception(_('Add storage node failed!'));
+            }
+            if ($StorageNode->get('isMaster')) {
+                $find = [
+                    'isMaster' => 1,
+                    'storagegroupID' => $StorageNode->get('storagegroupID')
+                ];
+                $masternodes = Route::getIds(
+                    'storagenode',
+                    $find
+                );
+                (new StorageNodeManager())
+                    ->update(
+                        [
+                            'id' => array_diff(
+                                (array)$masternodes,
+                                (array)$StorageNode->get('id')
+                            )
+                        ],
+                        '',
+                        ['isMaster' => 0]
+                    );
+            }
+            $code = HTTPResponseCodes::HTTP_CREATED;
+            $hook = 'STORAGENODE_ADD_SUCCESS';
+            $msg = json_encode(
+                [
+                    'msg' => _('Storage Node added!'),
+                    'title' => _('Storage Node Create Success')
+                ]
+            );
+            if ($warning) {
+                $warn = _(
+                    'Unable to connect using ip, user, and/or password provided!'
+                );
+                $warn .= '<br/><br/>';
+                $warn .= _('Storage Node created successfully');
+                $title = _('Storage Node Create Warning');
+                $msg = json_encode(
+                    [
+                        'warning' => $warn,
+                        'title' => $title
+                    ]
+                );
+            } else {
+                self::$FOGSSH->disconnect();
+            }
+        } catch (\Exception $e) {
+            $code = (
+                $serverFault ?
+                HTTPResponseCodes::HTTP_INTERNAL_SERVER_ERROR :
+                HTTPResponseCodes::HTTP_BAD_REQUEST
+            );
+            $hook = 'STORAGENODE_ADD_FAIL';
+            $msg = json_encode(
+                [
+                    'error' => $e->getMessage(),
+                    'title' => _('Storage Node Create Fail')
+                ]
+            );
+        }
+        //header(
+        //    'Location: ../management/index.php?node=storagenode&sub=edit&sub='
+        //    . $StorageNode->get('id')
+        //);
+        $this->jsonHookResponse(
+            [
+                'StorageNode' => &$StorageNode,
+                'hook' => &$hook,
+                'code' => &$code,
+                'msg' => &$msg,
+                'serverFault' => &$serverFault
+            ],
+            $hook
+        );
+    }
+    /**
+     * Storage Node General
+     *
+     * @return void
+     */
+    public function storagenodeGeneral()
+    {
+        // Post Fields
+        self::checkAuthAndCSRF();
+        $storagenode = (
+            filter_input(INPUT_POST, 'storagenode') ?:
+            $this->obj->get('name')
+        );
+        $description = (
+            filter_input(INPUT_POST, 'description') ?:
+            $this->obj->get('description')
+        );
+        $ip = (
+            filter_input(INPUT_POST, 'ip') ?:
+            $this->obj->get('ip')
+        );
+        $webroot = (
+            filter_input(INPUT_POST, 'webroot') ?:
+            $this->obj->get('webroot')
+        );
+        $maxClients = (
+            (int)filter_input(INPUT_POST, 'maxClients') ?:
+            $this->obj->get('maxClients')
+        );
+        // 0 is stored for "use the global setting"; show it as blank.
+        $sshPort = (
+            filter_input(INPUT_POST, 'sshport') ?:
+            $this->obj->get('sshport')
+        ) ?: '';
+        $ftpPort = (
+            filter_input(INPUT_POST, 'ftpport') ?:
+            $this->obj->get('ftpport')
+        ) ?: '';
+        $bandwidth = (
+            filter_input(INPUT_POST, 'bandwidth') ?:
+            $this->obj->get('bandwidth')
+        );
+        $imagingBudget = (
+            filter_input(INPUT_POST, 'imagingBudget') ?:
+            $this->obj->get('imagingBudget')
+        );
+        $storagegroupID = (
+            (int)filter_input(INPUT_POST, 'storagegroupID') ?:
+            $this->obj->get('storagegroupID')
+        );
+        $path = (
+            filter_input(INPUT_POST, 'path') ?:
+            $this->obj->get('path')
+        );
+        $ftppath = (
+            filter_input(INPUT_POST, 'ftppath') ?:
+            $this->obj->get('ftppath')
+        );
+        $snapinpath = (
+            filter_input(INPUT_POST, 'snapinpath') ?:
+            $this->obj->get('snapinpath')
+        );
+        $sslpath = (
+            filter_input(INPUT_POST, 'sslpath') ?:
+            $this->obj->get('sslpath')
+        );
+        $bitrate = (
+            filter_input(INPUT_POST, 'bitrate') ?:
+            $this->obj->get('bitrate')
+        );
+        $helloInterval = (int)(
+            filter_input(INPUT_POST, 'helloInterval') ?:
+            $this->obj->get('helloInterval')
+        );
+        $interface = (
+            filter_input(INPUT_POST, 'interface') ?:
+            $this->obj->get('interface')
+        );
+        $user = (
+            filter_input(INPUT_POST, 'user') ?:
+            $this->obj->get('user')
+        );
+        $pass = (
+            filter_input(INPUT_POST, 'pass') ?:
+            $this->obj->get('pass')
+        );
+        $apikey = (
+            filter_input(INPUT_POST, 'apikey') ?:
+            $this->obj->get('key')
+        );
+        $isgren = isset($_POST['isGraphEnabled']) ?:
+            $this->obj->get('isGraphEnabled');
+        $isen = isset($_POST['isEnabled']) ?:
+            $this->obj->get('isEnabled');
+        $isMaster = isset($_POST['isMaster']) ?:
+            $this->obj->get('isMaster');
+        // POST only, like the checkboxes above: a link must not pre-check it.
+        $serveHttps = null !== filter_input(INPUT_POST, 'serveHttps') ?:
+            $this->obj->get('serveHttps');
+        if ($serveHttps) {
+            $serveHttps = ' checked';
+        } else {
+            $serveHttps = '';
+        }
+        // POST only, like serveHttps.
+        $pullHttps = null !== filter_input(INPUT_POST, 'pullHttps') ?:
+            $this->obj->get('pullHttps');
+        if ($pullHttps) {
+            $pullHttps = ' checked';
+        } else {
+            $pullHttps = '';
+        }
+        if ($isgren) {
+            $isgren = ' checked';
+        } else {
+            $isgren = '';
+        }
+        if ($isen) {
+            $isen = ' checked';
+        } else {
+            $isen = '';
+        }
+        if ($isMaster) {
+            $isMaster = ' checked';
+        } else {
+            $isMaster = '';
+        }
+        $graphcolor = (
+            filter_input(INPUT_POST, 'graphcolor') ?:
+            $this->obj->get('graphcolor')
+        );
+
+        $labelClass = 'col-sm-3 col-form-label';
+
+        $fields = [
+            // Basic information
+            self::makeLabel(
+                $labelClass,
+                'storagenode',
+                _('Storage Node Name')
+            ) => self::makeInput(
+                'form-control storagenodename-input',
+                'storagenode',
+                _('Storage Node Name'),
+                'text',
+                'storagenode',
+                $storagenode,
+                true,
+                false
+            ),
+            self::makeLabel(
+                $labelClass,
+                'description',
+                _('Storage Node Description')
+            ) => self::makeTextarea(
+                'form-control storeagenodedescription-input',
+                'description',
+                _('Storage Node Description'),
+                'description',
+                $description,
+                false,
+                false
+            ),
+            // Node information
+            self::makeLabel(
+                $labelClass,
+                'storagegroupID',
+                _('Storage Group')
+            ) => (new StorageGroupManager())
+            ->buildSelectBox(
+                $storagegroupID,
+                'storagegroupID'
+            ),
+            self::makeLabel(
+                $labelClass,
+                'ip',
+                _('Storage Node IP')
+            ) => self::makeInput(
+                'form-control storagenodeip-input',
+                'ip',
+                '127.0.0.1',
+                'text',
+                'ip',
+                $ip,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'webroot',
+                _('Storage Node Web Root')
+            ) => self::makeInput(
+                'form-control storagenodewebroot-input',
+                'webroot',
+                '/fog',
+                'text',
+                'webroot',
+                $webroot,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'maxClients',
+                _('Storage Node Max Clients')
+            ) => self::makeInput(
+                'form-control storagenodemaxclients-input',
+                'maxClients',
+                '',
+                'number',
+                'maxClients',
+                $maxClients
+            ),
+            // Per-node ports (forum 18303). Blank or 0 keeps the global
+            // setting, so the help text names which one.
+            self::makeLabel(
+                $labelClass,
+                'sshport',
+                _('SSH Port')
+                . '<br/>('
+                . _('Blank uses the global FOG_SSH_PORT')
+                . ')'
+            ) => self::makeInput(
+                'form-control storagenodesshport-input',
+                'sshport',
+                '',
+                'number',
+                'sshport',
+                $sshPort,
+                false,
+                false,
+                -1,
+                -1,
+                'min="0" max="65535"'
+            ),
+            self::makeLabel(
+                $labelClass,
+                'ftpport',
+                _('FTP Port')
+                . '<br/>('
+                . _('Blank uses the global FOG_FTP_PORT')
+                . ')'
+            ) => self::makeInput(
+                'form-control storagenodeftpport-input',
+                'ftpport',
+                '',
+                'number',
+                'ftpport',
+                $ftpPort,
+                false,
+                false,
+                -1,
+                -1,
+                'min="0" max="65535"'
+            ),
+            // Node Checkboxes
+            self::makeLabel(
+                $labelClass,
+                'isMaster',
+                _('Storage Node Master')
+            ) => self::makeInput(
+                'storagenodeismaster-input',
+                'isMaster',
+                '',
+                'checkbox',
+                'isMaster',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                $isMaster
+            ),
+            self::makeLabel(
+                $labelClass,
+                'isEnabled',
+                _('Storage Node Enabled')
+            ) => self::makeInput(
+                'storagenodeisenabled-input',
+                'isEnabled',
+                '',
+                'checkbox',
+                'isEnabled',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                $isen
+            ),
+            self::makeLabel(
+                $labelClass,
+                'isGraphEnabled',
+                _('Graph Enabled')
+                . '<br/>('
+                . _('On Dashboard')
+                . ')'
+            ) => self::makeInput(
+                'storagenodeisgraphenabled-input',
+                'isGraphEnabled',
+                '',
+                'checkbox',
+                'isGraphEnabled',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                $isgren
+            ),
+            self::makeLabel(
+                $labelClass,
+                'serveHttps',
+                _('Serve images over HTTPS')
+            ) => self::makeInput(
+                'storagenodeservehttps-input',
+                'serveHttps',
+                '',
+                'checkbox',
+                'serveHttps',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                $serveHttps
+            ),
+            self::makeLabel(
+                $labelClass,
+                'pullHttps',
+                _('Pull images over HTTPS')
+            ) => self::makeInput(
+                'storagenodepullhttps-input',
+                'pullHttps',
+                '',
+                'checkbox',
+                'pullHttps',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                $pullHttps
+            ),
+            // Shown so an admin can see whether the node can be offered
+            // HTTPS at all. Disabled, so the browser never posts it: only
+            // service/nodecert.php writes the pin.
+            self::makeLabel(
+                $labelClass,
+                'tlsPin',
+                _('TLS Pin')
+            ) => self::makeInput(
+                'form-control font-monospace storagenodetlspin-input',
+                'tlsPin',
+                // makeInput() does not escape the placeholder, and a
+                // translation may hold a quote.
+                \Initiator::e(_('None yet. The node gets one when it requests its web certificate.')),
+                'text',
+                'tlsPin',
+                (string)$this->obj->get('tlsPin'),
+                false,
+                false,
+                -1,
+                -1,
+                '',
+                false,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'graphcolor',
+                _('Graph Color')
+                . '<br/>('
+                . _('On Dashboard')
+                . ')'
+            ) => self::makeInput(
+                'jscolor {required:false} {refine: false} '
+                    . 'form-control storagenodecolor-input',
+                'graphcolor',
+                'FFFFFF',
+                'text',
+                'graphcolor',
+                $graphcolor
+            ),
+            // Bandwidth/Network Limiting
+            // Names both roles on purpose. This field drives the dashboard
+            // bandwidth graph (status/bandwidth.php?dev=), and #908 made it
+            // the multicast interface fallback when the routing table
+            // cannot answer. Until then nothing read it, so it drifted --
+            // the reference server had a NIC recorded that no longer
+            // existed. A field whose purpose is stated is a field someone
+            // maintains.
+            self::makeLabel(
+                $labelClass,
+                'interface',
+                _('Network Interface')
+                . '<br/>('
+                . _(
+                    'bandwidth graph, and multicast when the interface '
+                    . 'cannot be derived from the routing table'
+                )
+                . ')'
+            ) => self::makeInput(
+                'form-control storagenodeinterface-input',
+                'interface',
+                'eth0',
+                'text',
+                'interface',
+                $interface
+            ),
+            self::makeLabel(
+                $labelClass,
+                'bandwidth',
+                _('Replication Bandwidth')
+                . '<br/>('
+                . _('Kbps')
+                . ')'
+            ) => self::makeInput(
+                'form-control storagenodebandwidth-input',
+                'bandwidth',
+                '0',
+                'number',
+                'bandwidth',
+                $bandwidth
+            ),
+            // The multicast manager holds a new session until this budget
+            // has room (#2471). 0 uses the link speed the node reports.
+            self::makeLabel(
+                $labelClass,
+                'imagingBudget',
+                _('Imaging Bandwidth Budget (Mbit/s)')
+                . '<br/>('
+                . _(
+                    '0 uses the link speed the node reports. Set a lower '
+                    . 'value to leave room for other traffic.'
+                )
+                . ')'
+            ) => self::makeInput(
+                'form-control storagenodeimagingbudget-input',
+                'imagingBudget',
+                '0',
+                'number',
+                'imagingBudget',
+                $imagingBudget,
+                false,
+                false,
+                -1,
+                -1,
+                'min="0"'
+            ),
+            self::makeLabel(
+                $labelClass,
+                'bitrate',
+                _('Multicast Bitrate')
+            ) => self::makeInput(
+                'form-control storagenodebitrate-input',
+                'bitrate',
+                '100m',
+                'text',
+                'bitrate',
+                $bitrate
+            ),
+            self::makeLabel(
+                $labelClass,
+                'helloInterval',
+                _('Re-Transmit Hello Interval')
+            ) => self::makeInput(
+                'form-control storagenodehellointerval-input',
+                'helloInterval',
+                '300',
+                'number',
+                'helloInterval',
+                $helloInterval
+            ),
+            // Node Path Locations
+            self::makeLabel(
+                $labelClass,
+                'path',
+                _('Storage Node Image Path')
+            ) => self::makeInput(
+                'form-control storagenodeimagepath-input',
+                'path',
+                '/images/',
+                'text',
+                'path',
+                $path,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'ftppath',
+                _('Storage Node FTP Path')
+            ) => self::makeInput(
+                'form-control storagenodeftppath-input',
+                'ftppath',
+                '/images/',
+                'text',
+                'ftppath',
+                $ftppath,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'snapinpath',
+                _('Storage Node Snapin Path')
+            ) => self::makeInput(
+                'form-control storagenodeftppath-input',
+                'snapinpath',
+                '/opt/fog/snapins/',
+                'text',
+                'snapinpath',
+                $snapinpath,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'sslpath',
+                _('Storage Node SSL Path')
+            ) => self::makeInput(
+                'form-control storagenodesslpath-input',
+                'sslpath',
+                '/opt/fog/pki/client/',
+                'text',
+                'sslpath',
+                $sslpath,
+                true
+            ),
+            // The system account FOG signs in as ON the node. Named
+            // "FTP User"/"FTP Password" until now, which described only half
+            // of what it does: the replicators use it for FTP transfers, and
+            // this page's own save-time reachability check uses it for an SSH
+            // login. It is a service account on the node, not a FOG web user,
+            // so it is named for what it is rather than for one protocol.
+            self::makeLabel(
+                $labelClass,
+                'user',
+                _('Node Service Account')
+            ) => self::makeInput(
+                'form-control storagenodeuser-input',
+                'user',
+                'fog',
+                'text',
+                'user',
+                $user,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'pass',
+                _('Node Service Account Password')
+            ) => '<div class="input-group">'
+            . self::makeInput(
+                'form-control storagenodepass-input',
+                'pass',
+                _('Password'),
+                'password',
+                'pass',
+                $pass,
+                true
+            )
+            . '</div>'
+            . '<div class="form-text">'
+            . _(
+                'The account on the node itself that FOG signs in as, over '
+                . 'SSH to check the node is reachable and over FTP to move '
+                . 'images and snapins. Created by the installer, normally '
+                . '"fogproject". This is not a FOG web user.'
+            )
+            . '</div>',
+            // Only needed when the peer is a full FOG server with its own
+            // database. A true storage node reads the master's
+            // globalSettings, so it already shares FOG_NODE_API_KEY and
+            // this stays empty.
+            //
+            // A text input rather than a password one, deliberately: the
+            // whole point of the field is that the administrator has to
+            // read the value and set it as the peer's own
+            // FOG_NODE_API_KEY. A masked field cannot be transcribed. It
+            // is never emitted by the API -- 'key' is already in
+            // Route::$sensitiveAlwaysFields -- and this page is admin only.
+            self::makeLabel(
+                $labelClass,
+                'apikey',
+                _('Node API Signing Key')
+            ) => self::makeInput(
+                'form-control storagenodeapikey-input',
+                'apikey',
+                _('Leave empty unless this node is its own FOG server'),
+                'text',
+                'apikey',
+                $apikey,
+                false
+            )
+            . '<div class="form-text">'
+            . _(
+                'Only for a peer running its own FOG database. On that '
+                . 'peer run bin/fog-node-key.php --set with this same '
+                . 'value, or it cannot verify requests this server signs.'
+            )
+            . '</div>',
+        ];
+
+        $buttons = self::makeButton(
+            'general-send',
+            _('Update'),
+            'btn btn-primary float-end'
+        );
+        $buttons .= self::makeButton(
+            'general-delete',
+            _('Delete'),
+            'btn btn-danger float-start'
+        );
+
+        self::$HookManager->processEvent(
+            'STORAGENODE_GENERAL_FIELDS',
+            [
+                'fields' => &$fields,
+                'buttons' => &$buttons,
+                'StorageNode' => &$this->obj
+            ]
+        );
+        $rendered = self::formFields($fields);
+        unset($fields);
+
+        $this->renderGeneralForm('storagenode', $rendered, $buttons);
+    }
+    /**
+     * Storage node general post update.
+     *
+     * @return void
+     */
+    public function storagenodeGeneralPost()
+    {
+        self::checkAuthAndCSRF();
+        // Setup and filter our vars.
+        $storagenode = trim(
+            (string)filter_input(INPUT_POST, 'storagenode')
+        );
+        $ip = trim(
+            (string)filter_input(INPUT_POST, 'ip')
+        );
+        $maxClients = (int)trim(
+            (string)filter_input(INPUT_POST, 'maxClients')
+        );
+        $interface = trim(
+            (string)filter_input(INPUT_POST, 'interface')
+        );
+        $user = trim(
+            (string)filter_input(INPUT_POST, 'user')
+        );
+        $pass = trim(
+            (string)filter_input(INPUT_POST, 'pass')
+        );
+        // Read before any connection check: they use the posted ssh port.
+        $sshPort = self::_postPort('sshport', _('SSH Port'));
+        $ftpPort = self::_postPort('ftpport', _('FTP Port'));
+        // Before the connection checks: a refusal needs no network.
+        $imagingBudget = self::_postImagingBudget();
+        // Three unrelated things can fail here -- the node can be off the
+        // network, its SSH service can refuse the handshake, or the account
+        // can be rejected -- and this used to report all three as
+        // "Unable to connect using ip, user, and/or password provided!".
+        // That names the password for a failure the password was never
+        // involved in: a handshake that never completed presented no
+        // credentials at all. Reported by Tom after an ssh2_connect -43
+        // ("failed getting banner") on a node whose password was correct
+        // and merely contained a '>', which made it look like an escaping
+        // bug. Say which stage actually failed instead.
+        $warning = '';
+        $testavail = self::$FOGURLRequests->isAvailable($ip, 30, $sshPort);
+        if (!array_shift($testavail)) {
+            $warning = sprintf(
+                '%s: %s',
+                _('The node did not answer on the network'),
+                $ip
+            );
+        } else {
+            self::$FOGSSH->username = $user;
+            self::$FOGSSH->password = $pass;
+            self::$FOGSSH->host = $ip;
+            // Two checks, because one login cannot prove both credentials.
+            // FOG offers its key first, and once the key is accepted the
+            // password is never sent, so a mistyped password would pass
+            // silently here and break FTP replication later (FOGService uses
+            // the same user and password for FTP). So the password is checked
+            // on its own with the key off, then the key is checked on its own.
+            // FOGSSH is a shared global, so the key is switched back on in
+            // the finally block whatever happens.
+            try {
+                self::$FOGSSH->usekey = false;
+                if (!self::$FOGSSH->connect('', $sshPort)) {
+                    if (self::$FOGSSH->lastFailure() === 'login') {
+                        $warning = sprintf(
+                            '%s: %s@%s',
+                            _('The node refused the SSH login for'),
+                            $user,
+                            $ip
+                        );
+                    } else {
+                        $warning = sprintf(
+                            '%s: %s. %s',
+                            _('Could not open an SSH connection to'),
+                            $ip,
+                            _(
+                                'This is a transport failure -- no credentials '
+                                . 'were sent -- so check sshd on the node.'
+                            )
+                        );
+                    }
+                } else {
+                    self::$FOGSSH->disconnect();
+                    // The password works. Now check the key on its own: FOG
+                    // offers it first (GH-2058), so a node that rejects it
+                    // still logs in by password. Say so now: the admin cannot
+                    // turn password logins off on the node until it has the
+                    // key.
+                    if (FOGSSH::hasKey()) {
+                        self::$FOGSSH->usekey = true;
+                        if (self::$FOGSSH->connect('', $sshPort)) {
+                            if (self::$FOGSSH->authMethod() !== 'key') {
+                                $warning = sprintf(
+                                    '%s: %s. %s',
+                                    _('The node accepted the password but not the FOG SSH key'),
+                                    $ip,
+                                    _(
+                                        'Re-run the installer on that node to install the '
+                                        . 'key. After that, you can disable password logins.'
+                                    )
+                                );
+                            }
+                            self::$FOGSSH->disconnect();
+                        }
+                    }
+                }
+            } finally {
+                self::$FOGSSH->usekey = true;
+            }
+        }
+        $bandwidth = trim(
+            (string)filter_input(INPUT_POST, 'bandwidth')
+        );
+        $description = trim(
+            (string)filter_input(INPUT_POST, 'description')
+        );
+        $webroot = trim(
+            (string)filter_input(INPUT_POST, 'webroot')
+        );
+        $isen = (int)isset($_POST['isEnabled']);
+        $isgren = (int)isset($_POST['isGraphEnabled']);
+        $isMaster = (int)isset($_POST['isMaster']);
+        $serveHttps = (int)(null !== filter_input(INPUT_POST, 'serveHttps'));
+        $pullHttps = (int)(null !== filter_input(INPUT_POST, 'pullHttps'));
+        $graphcolor = trim(
+            (string)filter_input(INPUT_POST, 'graphcolor')
+        );
+        $storagegroupID = (int)trim(
+            (string)filter_input(INPUT_POST, 'storagegroupID')
+        );
+        if (!$storagegroupID) {
+            $storagegroupID = self::minId(Route::getIds('storagegroup', false));
+        }
+        $path = trim(
+            (string)filter_input(INPUT_POST, 'path')
+        );
+        $ftppath = trim(
+            (string)filter_input(INPUT_POST, 'ftppath')
+        );
+        $snapinpath = trim(
+            (string)filter_input(INPUT_POST, 'snapinpath')
+        );
+        $sslpath = trim(
+            (string)filter_input(INPUT_POST, 'sslpath')
+        );
+        $bitrate = trim(
+            (string)filter_input(INPUT_POST, 'bitrate')
+        );
+        $helloInterval = (int)trim(
+            (string)filter_input(INPUT_POST, 'helloInterval')
+        );
+        if (!$storagenode) {
+            throw new \Exception(_('Storage Node Name is required'));
+        }
+        $exists = (new StorageNodeManager())
+            ->exists($storagenode, $this->obj->get('id'));
+        if ($storagenode != $this->obj->get('name')
+            && $exists
+        ) {
+            throw new \Exception(
+                _('A storage node already exists with this name!')
+            );
+        }
+        if (is_numeric($bandwidth)) {
+            if ($bandwidth < 0) {
+                throw new \Exception(
+                    _('Bandwidth should be numeric and greater than 0')
+                );
+            }
+        } else {
+            $bandwidth = '';
+        }
+        $this->obj
+            ->set('name', $storagenode)
+            ->set('description', $description)
+            ->set('ip', $ip)
+            ->set('webroot', $webroot)
+            ->set('maxClients', $maxClients)
+            ->set('isMaster', $isMaster)
+            ->set('storagegroupID', $storagegroupID)
+            ->set('path', $path)
+            ->set('ftppath', $ftppath)
+            ->set('snapinpath', $snapinpath)
+            ->set('sslpath', $sslpath)
+            ->set('bitrate', $bitrate)
+            ->set('helloInterval', $helloInterval)
+            ->set('interface', $interface)
+            ->set('isGraphEnabled', $isgren)
+            ->set('serveHttps', $serveHttps)
+            ->set('pullHttps', $pullHttps)
+            ->set('isEnabled', $isen)
+            ->set('user', $user)
+            ->set('pass', $pass)
+            ->set('key', trim((string)filter_input(INPUT_POST, 'apikey')))
+            ->set('bandwidth', $bandwidth)
+            ->set('imagingBudget', $imagingBudget)
+            ->set('sshport', $sshPort)
+            ->set('ftpport', $ftpPort)
+            ->set('graphcolor', $graphcolor);
+        if ($this->obj->get('isMaster')) {
+            $find = [
+                'isMaster' => 1,
+                'storagegroupID' => $this->obj->get('storagegroupID')
+            ];
+            $masternodes = Route::getIds(
+                'storagenode',
+                $find
+            );
+            (new StorageNodeManager())
+                ->update(
+                    [
+                        'id' => array_diff(
+                            (array)$masternodes,
+                            (array)$this->obj->get('id')
+                        )
+                    ],
+                    '',
+                    ['isMaster' => 0]
+                );
+        }
+        return $warning;
+    }
+    /**
+     * Viewing the Storage Node's Version information.
+     *
+     * @return void
+     */
+    public function storagenodeVersion()
+    {
+        echo '<div class="card">';
+        echo '<div class="card-body">';
+        if (!$this->obj->get('online')) {
+            // The node name is admin-supplied and stored verbatim, so it is
+            // escaped here. A node that is offline is the NORMAL state for a
+            // node that has not answered yet, so this branch is reached
+            // routinely -- by every admin who opens the node's edit page.
+            echo \Initiator::e((string)$this->obj->get('name'));
+            echo ' ';
+            echo _('is not currently online');
+        } else {
+            $url = filter_var(
+                sprintf(
+                    '%s://%s/%s/status/kernelvers.php',
+                    self::$httpproto,
+                    // Bracket an IPv6 literal: URL host part.
+                    self::urlHost($this->obj->get('ip')),
+                    self::webrootPath($this->obj->get('webroot'))
+                ),
+                FILTER_SANITIZE_URL
+            );
+            $data = ['ko' => 1];
+            $res = self::$FOGURLRequests->process(
+                $url,
+                'POST',
+                $data,
+                false,
+                false,
+                false,
+                false,
+                false
+            );
+            $res = array_shift($res);
+            echo $res;
+        }
+        echo '</div>';
+        echo '</div>';
+    }
+    /**
+     * The node's extra addresses (#2152).
+     *
+     * The node's own address (General tab) stays its primary address. An
+     * address here lets a multicast session be sent in the other IP family.
+     *
+     * @return void
+     */
+    public function storagenodeAddresses()
+    {
+        $rows = Route::getIds(
+            'nodeaddress',
+            ['storagenodeID' => (int)$this->obj->get('id')],
+            ['id', 'address', 'family', 'interface'],
+            'AND',
+            'id'
+        ) ?: [];
+        echo self::makeFormTag(
+            '',
+            'storagenode-addresses-form',
+            self::makeTabUpdateURL(
+                'storagenode-addresses',
+                $this->obj->get('id')
+            ),
+            'post',
+            'application/x-www-form-urlencoded',
+            true
+        );
+        echo '<input type="hidden" name="addressaction" '
+            . 'id="addressaction" value="add"/>';
+        echo '<div class="card">';
+        echo '<div class="card-body">';
+        echo '<p class="form-text">';
+        echo _(
+            'More IP addresses of this node. The address on the General '
+            . 'tab stays the primary address. A multicast task sent in '
+            . 'IPv4 or IPv6 uses an address of that family from here when '
+            . 'the primary address is of the other family.'
+        );
+        echo '</p>';
+        echo '<table class="table table-striped">';
+        echo '<thead><tr>';
+        echo '<th></th>';
+        echo '<th>' . _('Address') . '</th>';
+        echo '<th>' . _('Family') . '</th>';
+        echo '<th>' . _('Interface') . '</th>';
+        echo '</tr></thead>';
+        echo '<tbody>';
+        if (count((array)$rows) < 1) {
+            echo '<tr><td colspan="4">'
+                . _('No more addresses')
+                . '</td></tr>';
+        }
+        foreach ((array)$rows as $row) {
+            $row = (array)$row;
+            echo '<tr>';
+            echo '<td><input type="checkbox" name="removeaddresses[]" value="'
+                . (int)($row['id'] ?? 0)
+                . '"/></td>';
+            echo '<td>' . \Initiator::e($row['address'] ?? '') . '</td>';
+            echo '<td>IPv' . (int)($row['family'] ?? 0) . '</td>';
+            echo '<td>' . \Initiator::e($row['interface'] ?? '') . '</td>';
+            echo '</tr>';
+        }
+        echo '</tbody>';
+        echo '</table>';
+        $labelClass = 'col-sm-3 col-form-label';
+        echo self::formFields(
+            [
+                self::makeLabel(
+                    $labelClass,
+                    'nodeaddress',
+                    _('New Address')
+                ) => self::makeInput(
+                    'form-control',
+                    'address',
+                    '2001:db8::10',
+                    'text',
+                    'nodeaddress'
+                ),
+                self::makeLabel(
+                    $labelClass,
+                    'nodeaddressinterface',
+                    _('Interface')
+                ) => self::makeInput(
+                    'form-control',
+                    'interface',
+                    _('Optional'),
+                    'text',
+                    'nodeaddressinterface'
+                ),
+            ]
+        );
+        echo '</div>';
+        echo '<div class="card-footer">';
+        echo self::makeButton(
+            'storagenode-addresses-add',
+            _('Add'),
+            'btn btn-primary float-end'
+        );
+        echo self::makeButton(
+            'storagenode-addresses-remove',
+            _('Remove selected'),
+            'btn btn-danger float-start'
+        );
+        echo '</div>';
+        echo '</div>';
+        echo '</form>';
+    }
+    /**
+     * Adds or removes the node's extra addresses (#2152).
+     *
+     * NodeAddress::save() refuses a hostname and an address the node
+     * already has. A remove only reaches rows of this node.
+     *
+     * @return void
+     */
+    public function storagenodeAddressesPost()
+    {
+        $nodeID = (int)$this->obj->get('id');
+        $action = filter_input(INPUT_POST, 'addressaction');
+        if ('add' !== $action && 'remove' !== $action) {
+            throw new \Exception(_('Unknown address action'));
+        }
+        if ('remove' === $action) {
+            $ids = filter_input(
+                INPUT_POST,
+                'removeaddresses',
+                FILTER_VALIDATE_INT,
+                FILTER_REQUIRE_ARRAY
+            );
+            $ids = array_values(array_filter((array)$ids));
+            if (count($ids) < 1) {
+                throw new \Exception(_('No addresses are selected'));
+            }
+            Route::deletemass(
+                'nodeaddress',
+                [
+                    'id' => $ids,
+                    'storagenodeID' => $nodeID
+                ]
+            );
+            return;
+        }
+        $address = trim((string)filter_input(INPUT_POST, 'address'));
+        if ('' === $address) {
+            throw new \Exception(_('An address is required'));
+        }
+        $NodeAddress = (new NodeAddress())
+            ->set('storagenodeID', $nodeID)
+            ->set('address', $address)
+            ->set('interface', trim((string)filter_input(INPUT_POST, 'interface')));
+        if (!$NodeAddress->save()) {
+            throw new \Exception(_('Failed to add the address'));
+        }
+    }
+    /**
+     * Edit existing nodes.
+     *
+     * @return void
+     */
+    public function edit()
+    {
+        $this->notes = [
+            _('Storage Node') => $this->obj->get('name'),
+            _('Storage Group') => $this->obj->getStorageGroup()->get('name'),
+            _('Role') => (
+                $this->obj->get('isMaster') ?
+                _('Master') :
+                _('Member')
+            ),
+            _('Image Path') => $this->obj->get('path'),
+            _('Max Clients') => (string)$this->obj->get('maxClients')
+        ];
+        // Every note here mirrors a General-tab control, so the card can track
+        // the form instead of going stale until the next page load. Keys must
+        // match $notes exactly.
+        $this->noteSources = [
+            _('Storage Node') => '#storagenode',
+            _('Storage Group') => '#storagegroupID',
+            _('Role') => [
+                'sel' => '#isMaster',
+                'on' => _('Master'),
+                'off' => _('Member')
+            ],
+            _('Image Path') => '#path',
+            _('Max Clients') => '#maxClients'
+        ];
+        $tabData = [];
+
+        // General
+        $tabData[] = [
+            'name' => _('General'),
+            'id' => 'storagenode-general',
+            'generator' => function () {
+                $this->storagenodeGeneral();
+            }
+        ];
+
+        // Addresses (#2152)
+        $tabData[] = [
+            'name' => _('Addresses'),
+            'id' => 'storagenode-addresses',
+            'generator' => function () {
+                $this->storagenodeAddresses();
+            }
+        ];
+
+        // Info
+        $tabData[] = [
+            'name' => _('Information'),
+            'id' => 'storagenode-info',
+            'generator' => function () {
+                (new ServerInfo())->index();
+            }
+        ];
+
+        // Versions
+        $tabData[] = [
+            'name' => _('Versions'),
+            'id' => 'storagenode-version',
+            'generator' => function () {
+                $this->storagenodeVersion();
+            }
+        ];
+        $this->renderEditTabs($tabData, $this->obj);
+    }
+    /**
+     * Actually store the edits.
+     *
+     * @return void
+     */
+    public function editPost()
+    {
+        self::checkAuthAndCSRF();
+        header('Content-type: application/json');
+        self::$HookManager
+            ->processEvent(
+                'STORAGENODE_EDIT_POST',
+                ['StorageNode' => &$this->obj]
+            );
+        $serverFault = false;
+        try {
+            global $tab;
+            // Only the General tab returns a warning.
+            $warning = '';
+            switch ($tab) {
+                case 'storagenode-general':
+                    $warning = $this->storagenodeGeneralPost();
+                    break;
+                case 'storagenode-addresses':
+                    $this->storagenodeAddressesPost();
+            }
+            if (!$this->obj->save()) {
+                $serverFault = true;
+                throw new \Exception(_('Storage Node Update Failed'));
+            }
+            $code = HTTPResponseCodes::HTTP_ACCEPTED;
+            $hook = 'STORAGENODE_EDIT_SUCCESS';
+            $msg = json_encode(
+                [
+                    'msg' => _('Storage Node updated!'),
+                    'title' => _('Storage Node Update Success')
+                ]
+            );
+            if ($warning) {
+                $warning .= '<br/><br/>';
+                $warning .= _('Storage Node updated successfully');
+                $title = _('Storage Node Update Warning');
+                $msg = json_encode(
+                    [
+                        'warning' => $warning,
+                        'title' => $title
+                    ]
+                );
+            }
+        } catch (\Exception $e) {
+            $code = (
+                $serverFault ?
+                HTTPResponseCodes::HTTP_INTERNAL_SERVER_ERROR :
+                HTTPResponseCodes::HTTP_BAD_REQUEST
+            );
+            $hook = 'STORAGENODE_EDIT_FAIL';
+            $msg = json_encode(
+                [
+                    'error' => $e->getMessage(),
+                    'title' => _('Storage Node Update Fail')
+                ]
+            );
+        }
+
+        $this->jsonHookResponse(
+            [
+                'StorageNode' => &$this->obj,
+                'hook' => &$hook,
+                'code' => &$code,
+                'msg' => &$msg,
+                'serverFault' => &$serverFault
+            ],
+            $hook
+        );
+    }
+
+    /**
+     * How many storage nodes the Overview's list shows for one search, and
+     * how many images its table shows.
+     *
+     * @var int
+     */
+    const OVERVIEW_ROWS = 200;
+
+    /**
+     * Storage Nodes -> Overview: the nodes on the left, one node's summary on
+     * the right. The shape of Storage Groups -> Overview.
+     *
+     * The page needs storagenode.view, as List All Storage Nodes does:
+     * Authorization::_subToAction() maps a GET of 'overview',
+     * 'overviewPane' and every 'get*' sub to view. With ?id=N the page opens
+     * with node N selected.
+     *
+     * @return void
+     */
+    public function overview()
+    {
+        if (false === self::$showhtml) {
+            return;
+        }
+        $this->title = _('Storage Nodes Overview');
+        $selected = isset($this->obj) && $this->obj->isValid()
+            ? (int)$this->obj->get('id')
+            : 0;
+        echo self::renderOverviewShell(
+            [
+                'slug' => 'storagenodes',
+                'node' => 'storagenode',
+                'listSub' => 'getOverviewStoragenodes',
+                'itemsKey' => 'nodes',
+                'badgeKey' => 'active',
+                'selected' => $selected,
+                'listTitle' => _('Storage Nodes'),
+                'searchLabel' => _('Search storage nodes'),
+                'emptyText' => _('Select a storage node to see its summary.'),
+                'i18n' => [
+                    'noItems' => _('No storage node matches.'),
+                    'more' => _('Showing the first %d storage nodes. Search to narrow the list.'),
+                    'loadFail' => _('Unable to load this storage node.')
+                ]
+            ]
+        );
+    }
+
+    /**
+     * One storage node's summary, as an HTML fragment for the Overview page.
+     *
+     * The markup ships with empty placeholders. fog.storagenode.overview.js
+     * fills it from getOverview() every 10 seconds. The line under the title
+     * and the images table do not change in 10 seconds, so they are written
+     * here, escaped, and not polled.
+     *
+     * @return void
+     */
+    public function overviewPane()
+    {
+        if (!isset($this->obj) || !$this->obj->isValid()) {
+            return;
+        }
+        $nodeID = (int)$this->obj->get('id');
+        $groupID = (int)$this->obj->get('storagegroupID');
+        // Text for the script, so it is translated here and not in JS.
+        $i18n = [
+            'noActivity' => sprintf(
+                _('No imaging run in the last %d days.'),
+                self::OVERVIEW_CHART_DAYS
+            ),
+            'diskFree' => _('%s free of %s'),
+            'unavailable' => _('Unavailable'),
+            // The Dashboard's version route skips a node with its graph off.
+            'notReported' => _('Not reported')
+        ];
+        $group = (string)(new StorageGroup($groupID))->get('name');
+        echo '<h3 class="h5 mb-1">';
+        echo '<a href="?node=storagenode&sub=edit&id=' . $nodeID . '">'
+            . \Initiator::e((string)$this->obj->get('name')) . '</a>';
+        echo '</h3>';
+        echo '<p class="text-muted mb-3">'
+            . \Initiator::e(
+                implode(
+                    ' | ',
+                    [
+                        $group,
+                        '1' === (string)$this->obj->get('isMaster')
+                            ? _('Master') : _('Member'),
+                        '1' === (string)$this->obj->get('isEnabled')
+                            ? _('Enabled') : _('Disabled'),
+                        (string)$this->obj->get('ip')
+                    ]
+                )
+            )
+            . '</p>';
+        echo '<div id="storagenode-overview-card" data-storagenode-id="'
+            . $nodeID . '" data-i18n="'
+            . \Initiator::e((string)json_encode($i18n)) . '">';
+        // 1. Stat tiles. Initial value is a dash; the script fills them in.
+        echo self::renderStatTiles(
+            [
+                [
+                    'id' => 'storagenode-overview-tile-used',
+                    'value' => '—',
+                    'label' => _('Active Now')
+                ],
+                [
+                    'id' => 'storagenode-overview-tile-queued',
+                    'value' => '—',
+                    'label' => _('Queued')
+                ],
+                [
+                    'id' => 'storagenode-overview-tile-max',
+                    'value' => '—',
+                    'label' => _('Max Clients')
+                ]
+            ],
+            4
+        );
+        // 2. Imaging runs over time, one bar per day stacked by kind.
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">'
+            . sprintf(
+                _('Imaging Runs, Last %d Days'),
+                self::OVERVIEW_CHART_DAYS
+            )
+            . '</h4>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        echo '<div id="storagenode-overview-chart" '
+            . 'class="d-flex align-items-end" style="height:120px;"></div>';
+        echo '<p class="small mb-0 mt-2" id="storagenode-overview-legend">'
+            . '</p>';
+        echo '<p class="form-text mb-0">'
+            . _('Runs from before FOG recorded the storage node are not counted.')
+            . '</p>';
+        echo '</div>';
+        echo '</div>';
+        // 3. Disk use and version: asked of the node once, when the pane opens.
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">' . _('Disk and Version') . '</h4>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        echo '<dl class="row mb-0">';
+        echo '<dt class="col-sm-3">' . _('Disk Use') . '</dt>';
+        echo '<dd class="col-sm-9" id="storagenode-overview-disk">—</dd>';
+        echo '<dt class="col-sm-3">' . _('FOG Version') . '</dt>';
+        echo '<dd class="col-sm-9" id="storagenode-overview-version">—</dd>';
+        echo '</dl>';
+        echo '</div>';
+        echo '</div>';
+        // 4. The images on the node's storage group.
+        $images = self::overviewImages($groupID, $nodeID);
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">' . _('Images in the Storage Group')
+            . '</h4>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        echo '<table id="storagenode-overview-images" '
+            . 'class="table table-sm table-striped mb-0">';
+        echo '<thead><tr>';
+        foreach ([_('Image'), _('Size on Server'), _('Integrity')] as $heading) {
+            echo '<th>' . \Initiator::e($heading) . '</th>';
+        }
+        echo '</tr></thead><tbody>';
+        foreach ($images['images'] as $image) {
+            // A disabled image has no integrity state: a dash, no badge.
+            $badge = '—';
+            if (null !== $image['integrity']) {
+                $badge = '<a href="?node=image&sub=edit&id=' . $image['id']
+                    . '#image-integrity"><span class="badge text-bg-'
+                    . \Initiator::e($image['integrity']['color']) . '">'
+                    . \Initiator::e($image['integrity']['label'])
+                    . '</span></a>';
+            }
+            echo '<tr><td><a href="?node=image&sub=edit&id=' . $image['id']
+                . '">' . \Initiator::e($image['name']) . '</a></td><td>'
+                . \Initiator::e($image['size']) . '</td><td>'
+                // The badge links to the image's Integrity tab, which the
+                // image edit page guards with image.view. The color is one of
+                // the fixed ImageIntegrity::STATES values.
+                . $badge . '</td></tr>';
+        }
+        if (!count($images['images'])) {
+            echo '<tr><td colspan="3" class="text-muted">'
+                . _('No image is assigned to this storage group.')
+                . '</td></tr>';
+        }
+        echo '</tbody></table>';
+        if ($images['more']) {
+            echo '<p class="form-text mb-0">'
+                . \Initiator::e(
+                    sprintf(
+                        _('Showing the first %d images.'),
+                        self::OVERVIEW_ROWS
+                    )
+                )
+                . '</p>';
+        }
+        echo '</div>';
+        echo '</div>';
+        echo '<p class="form-text">' . _('Refreshes every 10 seconds.') . '</p>';
+        echo '</div>';
+    }
+
+    /**
+     * The storage node list for the Overview page, as JSON.
+     *
+     * @return void
+     */
+    public function getOverviewStoragenodes()
+    {
+        header('Content-type: application/json');
+        $this->jsonSend(
+            HTTPResponseCodes::HTTP_SUCCESS,
+            json_encode(
+                self::overviewNodes(
+                    trim((string)self::requestParam('search', '')),
+                    Authorization::scopedObjectWhere(
+                        'storagenode',
+                        '`nfsGroupMembers`.`ngmID`'
+                    )
+                )
+            )
+        );
+    }
+
+    /**
+     * The storage nodes, filtered by name.
+     *
+     * One query. The name carries the group, "node (group)", because the
+     * shared list shows one name. The badge is the node's own used-slot
+     * count, the number the Active Now tile shows. That count is one node
+     * object per row, which the list can afford because it is not polled.
+     *
+     * @param string      $search    Text the node name must contain; '' for
+     *                               all.
+     * @param string|null $nodeWhere The storage node scope fragment, or null
+     *                               for none. Core does not scope storage
+     *                               nodes; a plugin may.
+     *
+     * @return array ['nodes' => [id, name, active], 'more' => bool]
+     */
+    public static function overviewNodes($search, $nodeWhere = null)
+    {
+        $sql = 'SELECT `nfsGroupMembers`.`ngmID` AS `id`, '
+            . '`nfsGroupMembers`.`ngmMemberName` AS `name`, '
+            . '`nfsGroups`.`ngName` AS `grp` '
+            . 'FROM `nfsGroupMembers` LEFT OUTER JOIN `nfsGroups` ON '
+            . '`nfsGroups`.`ngID` = `nfsGroupMembers`.`ngmGroupID` WHERE 1=1'
+            . (null === $nodeWhere ? '' : ' AND (' . $nodeWhere . ')');
+        $binds = [];
+        if ('' !== $search) {
+            // A literal match: % and _ in the search are not wildcards.
+            $sql .= " AND `nfsGroupMembers`.`ngmMemberName` LIKE :search "
+                . "ESCAPE '!'";
+            $binds[':search'] = '%'
+                . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $search)
+                . '%';
+        }
+        $sql .= ' ORDER BY `nfsGroupMembers`.`ngmMemberName` ASC LIMIT '
+            . (self::OVERVIEW_ROWS + 1);
+        $rows = self::$DB->query($sql, [], $binds)
+            ->fetch(\PDO::FETCH_ASSOC, 'fetch_all')->get();
+        // PDODB answers no rows with false, and (array)false is [false].
+        $rows = is_array($rows) ? $rows : [];
+        $out = [];
+        foreach (array_slice($rows, 0, self::OVERVIEW_ROWS) as $row) {
+            $group = (string)($row['grp'] ?? '');
+            $out[] = [
+                'id' => (int)$row['id'],
+                'name' => (string)$row['name']
+                    . ('' === $group ? '' : ' (' . $group . ')'),
+                'active' => (int)(new StorageNode((int)$row['id']))
+                    ->getUsedSlotCount()
+            ];
+        }
+        return [
+            'nodes' => $out,
+            'more' => count($rows) > self::OVERVIEW_ROWS
+        ];
+    }
+
+    /**
+     * The images assigned to a storage group, with their size on the server.
+     *
+     * The group's, not the node's: FOG assigns an image to a group, and every
+     * node of a group holds its images. The integrity state is this node's
+     * own (#2429): the state label only, never a failure path or a message.
+     *
+     * @param int $groupID The storage group.
+     * @param int $nodeID  The node whose verification rows are read.
+     *
+     * @return array ['images' => [id, name, size, integrity], 'more' => bool];
+     *               integrity is null for a disabled image
+     */
+    public static function overviewImages($groupID, $nodeID)
+    {
+        $rows = self::$DB->query(
+            'SELECT `images`.`imageID` AS `id`, `images`.`imageName` AS `name`, '
+            . '`images`.`imageServerSize` AS `size`, '
+            . '`images`.`imageGeneration` AS `imggen`, '
+            . '`images`.`imageEnabled` AS `enabled`, '
+            . '`imageVerifications`.`ivState` AS `state`, '
+            . '`imageVerifications`.`ivGeneration` AS `gen`, '
+            . '`imageVerifications`.`ivReadAt` AS `readat` '
+            . 'FROM `imageGroupAssoc` '
+            . 'JOIN `images` ON `images`.`imageID` = '
+            . '`imageGroupAssoc`.`igaImageID` '
+            . 'LEFT OUTER JOIN `imageVerifications` ON '
+            . '`imageVerifications`.`ivImageID` = `images`.`imageID` '
+            . 'AND `imageVerifications`.`ivNodeID` = :node '
+            . 'WHERE `imageGroupAssoc`.`igaStorageGroupID` = :group '
+            . 'ORDER BY `images`.`imageName` ASC LIMIT '
+            . (self::OVERVIEW_ROWS + 1),
+            [],
+            [':group' => (int)$groupID, ':node' => (int)$nodeID]
+        )->fetch(\PDO::FETCH_ASSOC, 'fetch_all')->get();
+        $rows = is_array($rows) ? $rows : [];
+        $out = [];
+        // Once for the whole list: the validity cutoff, so a Verified copy
+        // read too long ago shows Expired here as on the Integrity tab.
+        $cutoff = ImageIntegrity::validCutoff();
+        foreach (array_slice($rows, 0, self::OVERVIEW_ROWS) as $row) {
+            // Same derived state as the image's Integrity tab. No row at all
+            // (a null state) is Not Verified.
+            $state = ImageIntegrity::deriveRow(
+                $row,
+                (int)($row['imggen'] ?? 0),
+                $cutoff
+            );
+            // A disabled image is listed for its name and size, but no
+            // service verifies it, so it has no state to show. The group
+            // summary leaves it out for the same reason.
+            $enabled = '1' === (string)($row['enabled'] ?? '1');
+            $out[] = [
+                'id' => (int)$row['id'],
+                'name' => (string)$row['name'],
+                'size' => self::formatByteSize($row['size']),
+                'integrity' => $enabled ? [
+                    'state' => $state,
+                    'label' => ImageIntegrity::label($state),
+                    'color' => ImageIntegrity::STATES[$state]
+                ] : null
+            ];
+        }
+        return [
+            'images' => $out,
+            'more' => count($rows) > self::OVERVIEW_ROWS
+        ];
+    }
+
+    /**
+     * Sends the overview numbers as JSON.
+     *
+     * The get prefix maps to the view permission in Authorization.
+     *
+     * @return void
+     */
+    public function getOverview()
+    {
+        header('Content-type: application/json');
+        // A request with no id gets no object-not-found redirect, and the
+        // storage filter refuses id 0, so answer not found here.
+        if (!$this->obj->isValid()) {
+            // jsonSend() exits.
+            $this->jsonSend(HTTPResponseCodes::HTTP_NOT_FOUND, json_encode([]));
+        }
+        $nodeID = (int)$this->obj->get('id');
+        $this->jsonSend(
+            HTTPResponseCodes::HTTP_SUCCESS,
+            json_encode(
+                [
+                    'used' => (int)$this->obj->getUsedSlotCount(),
+                    'queued' => (int)$this->obj->getQueuedSlotCount(),
+                    'max' => (int)$this->obj->get('maxClients'),
+                    // Only the hosts the user's sites reach: the runs.
+                    'kinds' => self::overviewImagingKinds(
+                        Authorization::scopedObjectWhere(
+                            'host',
+                            '`taskLog`.`logHostID`'
+                        ),
+                        null,
+                        null,
+                        ['node' => $nodeID]
+                    )
+                ]
+            )
+        );
+    }
+}

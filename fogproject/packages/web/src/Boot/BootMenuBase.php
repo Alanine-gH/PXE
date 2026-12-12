@@ -1,0 +1,1043 @@
+<?php
+/**
+ * Transport-agnostic half of the FOG boot menu
+ *
+ * PHP version 7.4+
+ *
+ * @category BootMenuBase
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\Boot;
+
+use FOG\Base\FOGBase;
+use FOG\Exception\DeployRefused;
+use FOG\Items\Image;
+use FOG\Items\MulticastSessionAssociation;
+use FOG\Items\StorageGroup;
+use FOG\Items\StorageNode;
+use FOG\Managers\NetworkScopeManager;
+use FOG\Net\ContentToken;
+use FOG\Net\NetworkScopes;
+use FOG\Net\TaskBootArm;
+use FOG\Router\Route;
+use FOG\Util\DeployPolicy;
+use FOG\Util\FirmwareApproval;
+
+/**
+ * Transport-agnostic half of the FOG boot menu
+ *
+ * getTasking() decides what a tasked host should boot and with which kernel
+ * arguments. None of that reasoning is iPXE's -- it is FOG's -- but it lived
+ * inside IpxeBootMenu because iPXE was the only consumer. A second bootloader
+ * (U-Boot/extlinux, for ARM boards whose firmware cannot chain iPXE) needs the
+ * identical decisions and a completely different output syntax, so the
+ * decisions live here and each subclass renders them.
+ *
+ * Subclasses supply the four rendering hooks below and nothing else about
+ * tasking: if a change belongs in one renderer only, it belongs in a hook.
+ *
+ * @category BootMenuBase
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+abstract class BootMenuBase extends FOGBase
+{
+    /**
+     * Every key=value variable taskKernelArgs() can emit.
+     *
+     * service/hostinfo.php drops these from its own fields before it merges
+     * the task variables, so a plugin cannot send one that the kernel line
+     * leaves out. The flags irqpoll and debug have no value and are not here.
+     * Keep it in step with the array taskKernelArgs() returns.
+     *
+     * @var array
+     */
+    const TASK_KEYS = [
+        'mac', 'ftp', 'storage', 'fosscripts', 'storageip', 'osid', 'osfamily', 'mcastrdv',
+        'hostname', 'chkdsk', 'img', 'imgType', 'imgPartitionType', 'imgid',
+        'imgFormat', 'PIGZ_COMP', 'shutdown', 'fdrive', 'hostearly', 'pct',
+        'ignorepg', 'port', 'mcastMaxWait', 'winuser', 'isdebug', 'seconds',
+        'bitlockerbypass', 'taskinfo', 'shutdownforced', 'diskcheck',
+        'diskselect', 'fwfirst',
+    ];
+    /**
+     * The kernel string
+     *
+     * @var string
+     */
+    protected $_kernel;
+    /**
+     * The storage prefix stripped back out of the kernel string
+     *
+     * @var string
+     */
+    protected $_storage;
+
+    /**
+     * Render the menu a host with no tasking should see.
+     *
+     * @return void
+     */
+    abstract public function printDefault();
+
+    /**
+     * Render the "this MAC is image-ignored" refusal.
+     *
+     * @return void
+     */
+    abstract protected function _printImageIgnored();
+
+    /**
+     * Render the refusal of a deploy by the image deploy policy (#2429).
+     *
+     * getTasking() returns right after it: a refused host is handed no
+     * kernel line, so FOS never mounts a node without a verified copy.
+     *
+     * @param string $reason why the policy refused, for the person at the
+     *                       machine
+     *
+     * @return void
+     */
+    abstract protected function _printDeployRefused($reason);
+
+    /**
+     * Render a kernel chain for a task.
+     *
+     * @param array $kernelArgsArray the argument set getTasking() computed
+     *
+     * @return void
+     */
+    abstract protected function _printTasking($kernelArgsArray);
+
+    /**
+     * Render a memtest tasking (task type 4).
+     *
+     * Memtest is not a kernel-and-init chain -- it is a memdisk image -- so
+     * the argument set getTasking() computed does not apply to it and the
+     * hook takes no arguments.
+     *
+     * @return void
+     */
+    abstract protected function _printMemtestTasking();
+
+    /**
+     * Get's a current tasking if any
+     *
+     * @return void
+     */
+    public function getTasking()
+    {
+        $Task = self::$Host->get('task');
+        if (!$Task->isValid() || $Task->isSnapinTasking()) {
+            $this->printDefault();
+        } else {
+            if (self::$Host->get('mac')->isImageIgnored()) {
+                $this->_printImageIgnored();
+            }
+            $this->_kernel = str_replace(
+                $this->_storage,
+                '',
+                $this->_kernel
+            );
+            $TaskType = $Task->getTaskType();
+            $imagingTasks = $TaskType->isImagingTask();
+            if ($TaskType->isMulticast()) {
+                $msaID = self::maxId(Route::getIds('multicastsessionassociation', ['taskID' => $Task->get('id')]));
+                $MulticastSessionAssoc = new MulticastSessionAssociation($msaID);
+                $MulticastSession = $MulticastSessionAssoc->getMulticastSession();
+                // The host keeps its own assigned image; the session image
+                // reaches the boot through reconcileMulticastImage() (#2213).
+            }
+            if ($TaskType->isInitNeededTasking()) {
+                $Image = self::reconcileMulticastImage(
+                    $Task,
+                    isset($MulticastSession) ? $MulticastSession : null,
+                    $Task->getImage()
+                );
+                $StorageGroup = null;
+                $StorageNode = null;
+                self::$HookManager->processEvent(
+                    'BOOT_TASK_NEW_SETTINGS',
+                    [
+                        'Host' => &self::$Host,
+                        'StorageNode' => &$StorageNode,
+                        'StorageGroup' => &$StorageGroup,
+                        'TaskType' => &$TaskType
+                    ]
+                );
+                if (!$StorageGroup || !$StorageGroup->isValid()) {
+                    $StorageGroup = $Image->getStorageGroup();
+                }
+                $getter = 'getOptimalStorageNode';
+                if ($Task->isCapture()
+                    || $TaskType->isCapture()
+                ) {
+                    $StorageGroup = $Image->getPrimaryStorageGroup();
+                    $getter = 'getMasterStorageNode';
+                }
+                if ($TaskType->isMulticast()) {
+                    $getter = 'getMasterStorageNode';
+                }
+                // The image a deploy reads, for the deploy policy (#2429).
+                // Null for a capture and for a task that images nothing: the
+                // policy is about the copy a deploy reads.
+                $deployImageID = DeployPolicy::deployImageID(
+                    $imagingTasks,
+                    $Task,
+                    $TaskType,
+                    $Image
+                );
+                // The least-loaded site node of the client's network scope,
+                // when the image can use one. A plugin's node from the first
+                // hook wins, so this runs only when that hook left none. FOS
+                // mounts `storage=` once, so a client on a remote site must
+                // get its site's node now: it cannot move later without
+                // crossing the WAN. Only an imaging deploy takes it (the
+                // overflow gate below): capture and multicast use the master,
+                // and a debug, wipe or inventory boot keeps today's node.
+                $scopeNodeID = 0;
+                if ((!$StorageNode || !$StorageNode->isValid())
+                    && 'getOptimalStorageNode' === $getter
+                ) {
+                    $scopeHit = self::scopeNodeFor(
+                        $Task,
+                        $TaskType,
+                        $Image,
+                        (string)self::$remoteaddr
+                    );
+                    if ($scopeHit) {
+                        list($StorageGroup, $StorageNode) = $scopeHit;
+                        $scopeNodeID = (int)$StorageNode->get('id');
+                    }
+                }
+                if (!$StorageNode || !$StorageNode->isValid()) {
+                    try {
+                        // A null image id is the old, unfiltered pick.
+                        $StorageNode = 'getOptimalStorageNode' === $getter
+                            ? $StorageGroup->getOptimalStorageNode($deployImageID)
+                            : $StorageGroup->{$getter}();
+                    } catch (DeployRefused $e) {
+                        // Require Verified and no verified node in the group.
+                        $this->_printDeployRefused($e->getMessage());
+                        return;
+                    }
+                }
+                if ($Task->get('storagenodeID') != $StorageNode->get('id')) {
+                    $Task->set('storagenodeID', $StorageNode->get('id'));
+                }
+                if ($Task->get('storagegroupID') != $StorageGroup->get('id')) {
+                    $Task->set('storagegroupID', $StorageGroup->get('id'));
+                }
+                $Task->save();
+                self::$HookManager->processEvent(
+                    'BOOT_TASK_NEW_SETTINGS',
+                    [
+                        'Host' => &self::$Host,
+                        'StorageNode' => &$StorageNode,
+                        'StorageGroup' => &$StorageGroup,
+                        'TaskType' => &$TaskType
+                    ]
+                );
+                // The node chosen here is the node the client images from:
+                // it goes into `storage=` below, and FOS never asks again.
+                // So a unicast deploy whose node is over capacity moves now,
+                // to a free node in the same group (forums 18310). This runs
+                // after the second hook because a plugin, such as a location
+                // with a fixed node, sets the node again there. Captures and
+                // multicast stay on the master. A node the scope chose is not
+                // moved while it is still the node after the second hook: the
+                // scope already took the least-loaded site node, so when it is
+                // full every site node is, and its clients queue at check-in.
+                // Overflow picks any node in the group, which can be another
+                // site across the WAN. A plugin that sets another node in
+                // either hook gets the overflow step as before.
+                if ('getOptimalStorageNode' === $getter
+                    && $imagingTasks
+                    && !($scopeNodeID
+                        && (int)$StorageNode->get('id') === $scopeNodeID)
+                ) {
+                    $Overflow = $StorageGroup->getOverflowNode(
+                        $StorageNode,
+                        self::$Host->get('id'),
+                        $deployImageID
+                    );
+                    if ($Overflow) {
+                        $StorageNode = $Overflow;
+                    }
+                }
+                // The task records the node the client will actually use,
+                // so slot counts and the task list match the real load.
+                if ($Task->get('storagenodeID') != $StorageNode->get('id')) {
+                    $Task->set('storagenodeID', $StorageNode->get('id'))->save();
+                }
+                // The hand-off (#2429): the node is final, and the kernel
+                // line below gives it to FOS. A plugin's node from either
+                // hook, a scope node and an overflow node all end up here, so
+                // this is the guarantee that FOS never mounts a node without
+                // a verified copy under Require Verified. Warn is not logged
+                // here: TaskQueue::checkIn writes the one line of a deploy.
+                if (null !== $deployImageID) {
+                    try {
+                        DeployPolicy::assertNodeVerified(
+                            $Image,
+                            $StorageNode,
+                            $TaskType->isMulticast()
+                        );
+                    } catch (DeployRefused $e) {
+                        $this->_printDeployRefused($e->getMessage());
+                        return;
+                    }
+                }
+            }
+            // The first IP that boots a task owns its FOS secrets (#2607).
+            // After every DeployRefused return above: a refused deploy never
+            // boots FOS. This is a new boot of the task, so a boot from the
+            // same IP (the capsule reboot of a firmware-first deploy) gets
+            // the secrets again, and a boot from another IP is logged and
+            // changes nothing. A raw UPDATE, not $Task->save().
+            TaskBootArm::arm(
+                (int)$Task->get('id'),
+                (string)self::$remoteaddr,
+                true,
+                (string)self::$Host->get('name')
+            );
+            // Read-only: the node, group, hooks and task saves are above.
+            $kernelArgsArray = self::taskKernelArgs(
+                $Task,
+                $TaskType,
+                isset($Image) ? $Image : null,
+                isset($StorageNode) ? $StorageNode : null,
+                isset($MulticastSession) ? $MulticastSession : null,
+                self::_extraArgs()
+            );
+            if ($Task->get('typeID') == 4) {
+                // Memtest is a memdisk image, not a kernel-and-init
+                // chain, so none of the arguments computed above apply to
+                // it and the renderer is handed no argument set at all.
+                $this->_printMemtestTasking();
+            } else {
+                // ENROLL_SECUREBOOT used to be special-cased here alongside
+                // Memtest, chaining straight to _enrollSecureBootChoice() so a
+                // scheduled task landed on the same MokManager screen as PXE
+                // menu item 14. It now boots FOS instead (mode=enrollsb, schema
+                // step 323), which is what lets it enroll automatically in Setup
+                // Mode and stage a request non-interactively otherwise -- so it
+                // takes the ordinary kernel-chain path like any other task.
+                //
+                // _enrollSecureBootChoice() and pxeID 14 both stay: chaining
+                // directly to MokManager is still how a technician answers a
+                // pending request, or enrolls from local FAT media on a machine
+                // FOS cannot boot.
+                $this->_printTasking($kernelArgsArray);
+            }
+        }
+    }
+
+    /**
+     * The site node a booting client deploys from, and its group.
+     *
+     * The one rule both deploy paths share: getTasking() for a host with a
+     * task, and IpxeBootMenu::falseTasking() for a pending host or a boot
+     * PIN. The scope that holds the address has a set of site nodes: its
+     * explicit list, or else every node whose address is inside its network
+     * (NetworkScopes::siteNodeIDs()). A node counts in any storage group the
+     * image is assigned to, because a multi-site install gives each site its
+     * own group. The candidates are the (group, node) pairs, the image's
+     * primary group first, then the rest in the order the image lists them,
+     * each with the set nodes that group finds eligible. The candidate with
+     * the lowest client load wins, and a tie keeps the candidate order. The
+     * caller then boots with its group, so the task's storagegroupID matches
+     * its node.
+     *
+     * @param Image  $Image the image to deploy
+     * @param string $ip    the booting client's address
+     *
+     * @return array|null [StorageGroup, StorageNode], null when no scope
+     *                    holds the address, its set is empty, or no group
+     *                    of the image finds a set node eligible
+     */
+    public static function scopeNode(Image $Image, string $ip): ?array
+    {
+        $scope = NetworkScopes::scopeForAddress(
+            $ip,
+            (new NetworkScopeManager())->all()
+        );
+        if (null === $scope) {
+            return null;
+        }
+        // DNS only when the scope has no explicit list: an explicit list
+        // is the set as it stands, so no name is resolved.
+        $addresses = [];
+        if ([] === (array)($scope['storageNodeIDs'] ?? [])) {
+            $addresses = NetworkScopes::addressesByNode(
+                (new NetworkScopeManager())->storageNodes()
+            );
+        }
+        $siteNodeIDs = NetworkScopes::siteNodeIDs($scope, $addresses);
+        // Under Require Verified only a site node with a verified copy of the
+        // image counts (#2429). When none does, no scope hit: the caller
+        // takes the group pick, which applies the same rule.
+        $siteNodeIDs = DeployPolicy::filterCandidates(
+            (int)$Image->get('id'),
+            $siteNodeIDs
+        );
+        if ([] === $siteNodeIDs) {
+            return null;
+        }
+        $groups = [$Image->getStorageGroup()];
+        $seen = [(int)$groups[0]->get('id')];
+        foreach ((array)$Image->get('storagegroups') as $groupID) {
+            if (in_array((int)$groupID, $seen, true)) {
+                continue;
+            }
+            $seen[] = (int)$groupID;
+            $groups[] = new StorageGroup($groupID);
+        }
+        $best = null;
+        $bestLoad = 0.0;
+        foreach ($groups as $group) {
+            foreach ($siteNodeIDs as $nodeID) {
+                $node = $group->preferredNode($nodeID);
+                if (!$node) {
+                    continue;
+                }
+                $load = (float)$node->getClientLoad();
+                // Strictly lower only: a tie keeps the earlier candidate.
+                if (null === $best || $load < $bestLoad) {
+                    $best = [$group, $node];
+                    $bestLoad = $load;
+                }
+            }
+        }
+        return $best;
+    }
+
+    /**
+     * The site node for a task, when its type takes one.
+     *
+     * The one gate for "this boot takes a site node": an imaging task that
+     * is not a capture (Task or TaskType) and not multicast. Capture and
+     * multicast use the master; a debug, wipe or inventory boot keeps
+     * today's node. getTasking() and service/hostinfo.php both call this.
+     *
+     * @param object $Task     the host's task
+     * @param object $TaskType the task's type
+     * @param Image  $Image    the image to deploy
+     * @param string $ip       the booting client's address
+     *
+     * @return array|null [StorageGroup, StorageNode], null when the type
+     *                    takes no site node or scopeNode() finds none
+     */
+    public static function scopeNodeFor(
+        $Task,
+        $TaskType,
+        Image $Image,
+        string $ip
+    ): ?array {
+        if (!$TaskType->isImagingTask()
+            || $Task->isCapture()
+            || $TaskType->isCapture()
+            || $TaskType->isMulticast()
+        ) {
+            return null;
+        }
+        return self::scopeNode($Image, $ip);
+    }
+
+    /**
+     * The image a task images with, once the multicast session is known.
+     *
+     * A multicast session carries the image its stream sends. When the task
+     * names another image, the session wins: the task follows it, and the
+     * image comes back as the session's. The host keeps its own assigned
+     * image (#2213). The boot menu and
+     * service/hostinfo.php both call this before taskKernelArgs(), so the
+     * kernel line and the reply name the image the stream carries. It sets
+     * the values only. The caller saves the task: getTasking() does so below,
+     * and hostinfo.php saves when the image changed.
+     *
+     * @param object      $Task             the host's task
+     * @param object|null $MulticastSession the session, null when not multicast
+     * @param object      $Image            the image the task names
+     *
+     * @return object the image to use
+     */
+    public static function reconcileMulticastImage($Task, $MulticastSession, $Image)
+    {
+        if (!$MulticastSession || !$MulticastSession->isValid()) {
+            return $Image;
+        }
+        $mcImgID = $MulticastSession->get('image');
+        if ($Task->get('imageID') == $mcImgID) {
+            return $Image;
+        }
+        $Task->set('imageID', $mcImgID);
+        return new Image($mcImgID);
+    }
+
+    /**
+     * Compute the task variables of a tasked host's kernel line.
+     *
+     * getTasking() chooses the storage node and group, runs the hooks and
+     * saves the task. This method only reads, so the boot menu and
+     * service/hostinfo.php build the variables from one source and cannot
+     * drift apart (ADR 0023).
+     *
+     * @param object      $Task             the host's task
+     * @param object      $TaskType         the task's type
+     * @param object|null $Image            the task's image, used by init tasks
+     * @param object|null $StorageNode      the chosen node, used by init tasks
+     * @param object|null $MulticastSession the multicast session, when multicast
+     * @param string $extraArgs        the extraargs the chain arrived with
+     *
+     * @return array the argument set, for flattenKernelArgs()
+     */
+    public static function taskKernelArgs(
+        $Task,
+        $TaskType,
+        $Image,
+        $StorageNode,
+        $MulticastSession,
+        $extraArgs
+    ) {
+        $imagingTasks = $TaskType->isImagingTask();
+        if ($TaskType->isInitNeededTasking()) {
+            $osid = (int)$Image->get('osID');
+            $osfamily = $Image->getOSFamily();
+            $storage = '';
+            $img = '';
+            $imgFormat = '';
+            $imgType = '';
+            $imgPartitionType = '';
+            $serviceNames = [
+                'FOG_CAPTUREIGNOREPAGEHIBER',
+                'FOG_CAPTURERESIZEPCT',
+                'FOG_CHANGE_HOSTNAME_EARLY',
+                'FOG_DISABLE_CHKDSK',
+                'FOG_DISK_HEALTH_CHECK',
+                'FOG_KERNEL_ARGS',
+                'FOG_KERNEL_DEBUG',
+                'FOG_MULTICAST_RENDEZVOUS',
+                'FOG_PIGZ_COMP',
+                'FOG_TFTP_HOST',
+                'FOG_WIPE_TIMEOUT'
+            ];
+            list(
+                $cappage,
+                $capresz,
+                $hosterl,
+                $chkdsk,
+                $diskcheck,
+                $kargs,
+                $kdebug,
+                $mcastrdv,
+                $pigz,
+                $tftp,
+                $timeout
+            ) = self::getSetting($serviceNames);
+            $shutdown = self::_wantsShutdown($TaskType->get('kernelArgs'))
+                || self::_wantsShutdown($extraArgs);
+            $globalPIGZ = $pigz;
+            $PIGZ_COMP = $globalPIGZ;
+            if ($StorageNode instanceof StorageNode && $StorageNode->isValid()) {
+                $ip = trim($StorageNode->get('ip'));
+                $ftp = $ip;
+            }
+            if ($imagingTasks) {
+                if (!($StorageNode instanceof StorageNode
+                    && $StorageNode->isValid())
+                ) {
+                    throw new \Exception(_('No valid storage nodes found'));
+                }
+                // A multicast session sent in one IP family (#2152): FOS
+                // reaches the node at its literal of that family, for NFS,
+                // FTP and the rendezvous check alike. Auto (0) keeps the
+                // node's primary address. No address in the family throws,
+                // as a missing node does above.
+                $ip = self::sessionNodeAddress(
+                    $StorageNode->get('id'),
+                    trim($StorageNode->get('ip')),
+                    (
+                        $MulticastSession && $MulticastSession->isValid()
+                    ) ? $MulticastSession->get('family') : null
+                );
+                $ftp = $ip;
+                // The host is bracketed after escapeshellcmd(), which would
+                // put a backslash before each bracket.
+                $storage = self::urlHost(escapeshellcmd($ip))
+                    . escapeshellcmd(
+                        sprintf(
+                            ':/%s/%s',
+                            trim($StorageNode->get('path'), '/'),
+                            (
+                                $TaskType->isCapture() ?
+                                'dev/' :
+                                ''
+                            )
+                        )
+                    );
+                $storageip = $ip;
+                $mcastrdv = self::mcastRdvForNode($mcastrdv, $storageip);
+                $img = escapeshellcmd(
+                    $Image->get('path')
+                );
+                $imgFormat = (int)$Image
+                    ->get('format');
+                $imgType = $Image
+                    ->getImageType()
+                    ->get('type');
+                $imgPartitionType = $Image
+                    ->getPartitionType();
+                $imgid = $Image
+                    ->get('id');
+                $image_PIGZ = $Image->get('compress');
+                if (is_numeric($image_PIGZ) && $image_PIGZ > -1) {
+                    $PIGZ_COMP = $image_PIGZ;
+                }
+                if (in_array($imgFormat, ['', null, 0, 1, 2, 3, 4])) {
+                    if ($PIGZ_COMP > 9) {
+                        $PIGZ_COMP = 9;
+                    }
+                }
+            } else {
+                // These setup so postinit scripts can operate.
+                if ($StorageNode instanceof StorageNode
+                    && $StorageNode->isValid()
+                ) {
+                    $ip = trim($StorageNode->get('ip'));
+                    $ftp = $ip;
+                } else {
+                    $ip = $tftp;
+                    $ftp = $tftp;
+                }
+                // Bracketed after escapeshellcmd(), as above.
+                $storage = self::urlHost(escapeshellcmd($ip))
+                    . escapeshellcmd(
+                        sprintf(
+                            ':/%s/dev/',
+                            trim($StorageNode->get('path'), '/')
+                        )
+                    );
+                $storageip = $ip;
+            }
+            // The group of the node in `storage=`: FOS fetches the scripts
+            // it runs as root from the FOG server for this group
+            // (service/fosscripts.php). 0 means no valid node, so no
+            // script runs.
+            $fosscripts = ($StorageNode instanceof StorageNode
+                && $StorageNode->isValid())
+                ? (int)$StorageNode->get('storagegroupID')
+                : 0;
+        }
+        if (self::$Host->isValid()) {
+            $mac = self::$Host->get('mac');
+        } else {
+            // Same correction as falseTasking(): there is no 'mac'
+            // request field to read -- the iPXE menu posts mac0,
+            // macboot and mac1..mac7 -- so this arm warned on an
+            // undefined index and produced an empty argument.
+            $mac = self::$requestMacs[0] ?? '';
+        }
+        $chkdsk = self::chkdskFlag(isset($chkdsk) ? $chkdsk : 1);
+        $MACs = self::$Host->getMyMacs();
+        $clientMacs = array_filter(
+            (array)self::parseMacList(
+                implode(
+                    '|',
+                    (array)$MACs
+                ),
+                false,
+                true
+            )
+        );
+        $fdrive = self::$Host->get('kernelDevice');
+        $imagingTaskActive = (isset($imagingTasks) && $imagingTasks);
+        // A source other than the task's own flag asks for the shutdown
+        // (#2286). The task flag can change while the task runs, so FOS
+        // follows the server for it. These sources are fixed at boot, so
+        // FOS must keep the kernel line.
+        $shutdownForced = self::_shutdownForced(
+            $TaskType->get('kernelArgs'),
+            $extraArgs,
+            isset($kargs) ? $kargs : '',
+            self::$Host->get('kernelArgs')
+        );
+        // Keep TASK_KEYS in step with the keys in this array.
+        return [
+            "mac=$mac",
+            "ftp=" . (isset($ftp) ? $ftp : ''),
+            "storage=" . (isset($storage) ? $storage : ''),
+            "fosscripts=" . (isset($fosscripts) ? $fosscripts : 0),
+            "storageip=" . (isset($storageip) ? $storageip : ''),
+            "osid=" . (isset($osid) ? $osid : ''),
+            "osfamily=" . (isset($osfamily) ? $osfamily : ''),
+            "irqpoll",
+            [
+                'value' => "mcastrdv=". (isset($mcastrdv) ? $mcastrdv : ''),
+                'active' => isset($mcastrdv) && !empty($mcastrdv)
+            ],
+            [
+                'value' => "hostname=" . self::$Host->get('name'),
+                'active' => (
+                    count($clientMacs ?: []) > 0
+                    || (
+                        self::$Host->isValid()
+                        && self::$Host->get('id') > 0
+                    )
+                ),
+            ],
+            [
+                'value' => "chkdsk=" . (isset($chkdsk) ? $chkdsk : ''),
+                'active' => $imagingTaskActive,
+            ],
+            [
+                'value' => "img=" . (isset($img) ? $img : ''),
+                'active' => $imagingTaskActive,
+            ],
+            [
+                'value' => "imgType=" . (isset($imgType) ? $imgType : ''),
+                'active' => $imagingTaskActive,
+            ],
+            [
+                'value' => "imgPartitionType=" . (isset($imgPartitionType) ? $imgPartitionType : ''),
+                'active' => $imagingTaskActive,
+            ],
+            [
+                'value' => "imgid=". (isset($imgid) ? $imgid : ''),
+                'active' => $imagingTaskActive,
+            ],
+            [
+                'value' => "imgFormat=". (isset($imgFormat) ? $imgFormat : ''),
+                'active' => $imagingTaskActive,
+            ],
+            [
+                'value' => "PIGZ_COMP=-". (isset($PIGZ_COMP) ? $PIGZ_COMP : '0'),
+                'active' => $imagingTaskActive,
+            ],
+            [
+                'value' => 'shutdown=1',
+                'active' => $Task->get('shutdown') || (isset($shutdown) ? $shutdown : false),
+            ],
+            [
+                'value' => 'shutdownforced=1',
+                'active' => $shutdownForced,
+            ],
+            [
+                'value' => "fdrive=$fdrive",
+                'active' => self::$Host->get('kernelDevice'),
+            ],
+            [
+                'value' => 'hostearly=1',
+                'active' => (
+                    isset($hosterl)
+                    && $hosterl
+                    && $imagingTaskActive ?
+                    true :
+                    false
+                ),
+            ],
+            [
+                'value' => sprintf(
+                    'pct=%d',
+                    (
+                        isset($capresz)
+                        && is_numeric($capresz)
+                        && $capresz >= 5
+                        && $capresz < 100 ?
+                        $capresz :
+                        '5'
+                    )
+                ),
+                'active' => $imagingTaskActive && $TaskType->isCapture(),
+            ],
+            [
+                'value' => sprintf(
+                    'ignorepg=%d',
+                    (
+                        isset($cappage) && $cappage ?
+                        1 :
+                        0
+                    )
+                ),
+                'active' => $imagingTaskActive && $TaskType->isCapture(),
+            ],
+            [
+                'value' => sprintf(
+                    'port=%s',
+                    (
+                        $TaskType->isMulticast() ?
+                        $MulticastSession->get('port') :
+                        null
+                    )
+                ),
+                'active' => $TaskType->isMulticast(),
+            ],
+            [
+                // FOS sizes udp-receiver's --start-timeout from this.
+                'value' => sprintf(
+                    'mcastMaxWait=%d',
+                    (
+                        $TaskType->isMulticast() ?
+                        $MulticastSession->maxwaitMinutes() :
+                        0
+                    )
+                ),
+                'active' => $TaskType->isMulticast(),
+            ],
+            [
+                'value' => sprintf(
+                    'winuser=%s',
+                    $Task->get('passreset')
+                ),
+                'active' => $TaskType->get('id') == '11',
+            ],
+            [
+                'value' => 'isdebug=yes',
+                'active' => $Task->get('isDebug'),
+            ],
+            [
+                'value' => 'debug',
+                'active' => isset($kdebug) && $kdebug,
+            ],
+            [
+                'value' => 'seconds='. (isset($timeout) ? $timeout : 300),
+                'active' => in_array($TaskType->get('id'), range(18, 20)),
+            ],
+            [
+                // FOS runs the SMART check of the target disk before a deploy
+                // writes anything, only when it sees this argument (#2354).
+                // A capture never carries it: it does not write the disk.
+                'value' => 'diskcheck=' . (isset($diskcheck) ? $diskcheck : ''),
+                'active' => $TaskType->isDeploy()
+                    && isset($diskcheck)
+                    && in_array($diskcheck, ['warn', 'block'], true),
+            ],
+            [
+                'value' => 'bitlockerbypass=1',
+                'active' => $Task->get('bypassbitlocker') > 0
+            ],
+            // #2419: FOS shows a target-disk menu on a Deploy that sets this.
+            // Mode 2, the boot-menu Deploy Image (#2640), sends multi: FOS
+            // asks only when several disks qualify. An older FOS ignores it.
+            [
+                'value' => 'diskselect='
+                    . (2 === (int)$Task->get('diskselect') ? 'multi' : '1'),
+                'active' => $TaskType->isDeploy()
+                    && $Task->get('diskselect') > 0,
+            ],
+            // #2457, phase 4: FOS installs the approved firmware updates
+            // before it deploys. A Firmware Update task never carries it.
+            [
+                'value' => 'fwfirst=1',
+                'active' => FirmwareApproval::isFirmwareFirst($Task),
+            ],
+            // ADR 0023 (fos): FOS reads service/hostinfo.php for the
+            // task settings only when it sees this argument. The hostless
+            // path (falseTasking) builds its own array, so it never
+            // carries it.
+            'taskinfo=1',
+            $TaskType->get('kernelArgs'),
+            isset($kargs) ? $kargs : '',
+            self::$Host->get('kernelArgs'),
+        ];
+    }
+
+    /**
+     * Remove the content variables from a kernel argument string.
+     *
+     * fogcontenturl, fogcontentpin, fogcontenttoken and fogcontentmanifest
+     * reach FOS only in the service/hostinfo.php reply (ADR 0046, fos
+     * ADR-0023). Every kernel token in FOG_KERNEL_ARGS, the host's kernel
+     * arguments or the task type's arguments that holds "fogcontent", once
+     * every character but a letter or digit is removed, is dropped whole.
+     * That also drops a token that only mentions the prefix, such as
+     * url=http://h/fogcontent/x; no real kernel argument does.
+     *
+     * @param mixed $args a kernel argument string
+     *
+     * @return string the string without those tokens
+     */
+    public static function stripContentArgs($args)
+    {
+        $args = (string)$args;
+        $out = '';
+        $len = strlen($args);
+        $i = 0;
+        while ($i < $len) {
+            // Keep the whitespace between tokens as it was.
+            if (ctype_space($args[$i])) {
+                $out .= $args[$i++];
+                continue;
+            }
+            // Split one token the way the kernel's next_arg() does: a double
+            // quote toggles quoting anywhere in the token, and only unquoted
+            // whitespace ends it, so "a"fogcontenturl=x is one token.
+            $start = $i;
+            $quoted = false;
+            while ($i < $len && ($quoted || !ctype_space($args[$i]))) {
+                if ($args[$i] === '"') {
+                    $quoted = !$quoted;
+                }
+                $i++;
+            }
+            $token = substr($args, $start, $i - $start);
+            // FOS also reads its variables with a shell loop that evals each
+            // word of /proc/cmdline. eval removes quotes and backslashes,
+            // expands ${x} and $(), honors +=, and runs ; and && as
+            // separators, so "fogcontenturl"=x, fogcontent''url+=x and
+            // a;fogcontenturl=x all set the variable. A token is dropped
+            // when it holds the content prefix once every character but a
+            // letter or digit is gone. That catches plain, quoted and
+            // separator forms. It is not a boundary: a name built by shell
+            // syntax (fog${a:-content}url, $'\146ogcontenturl',
+            // {fogcon,x}tenturl) gets past any text filter, and whoever
+            // writes kernel arguments already runs commands in FOS through
+            // that eval. So FOS must take these variables only from the
+            // hostinfo.php reply, and clear any kernel-line value.
+            $letters = preg_replace('/[^a-z0-9]/i', '', $token);
+            if (false === stripos((string)$letters, ContentToken::PREFIX)) {
+                $out .= $token;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Flatten an argument set from taskKernelArgs() into one kernel command
+     * line. Public because service/hostinfo.php flattens the same set, so its
+     * reply follows the same de-duplication and debug rewrite.
+     *
+     * An entry is either a plain string that is always included, or a
+     * ['value' => ..., 'active' => ...] pair that is included only when
+     * active. Both then get the same debug rewrite, which is why the two
+     * branches this replaces were identical apart from where the string came
+     * from.
+     *
+     * By value, not by reference: an earlier loop took &$arg over a (array)
+     * cast and unset() the reference inside the body, which does nothing
+     * useful here and is a trap the moment anyone writes through it -- the
+     * cast produces a temporary, so the write lands nowhere.
+     *
+     * This is arithmetic on FOG's own arguments, not syntax belonging to any
+     * one bootloader, so it lives here rather than being copied into each
+     * renderer -- a second copy is a second place for the debug rewrite or
+     * the de-duplication to drift.
+     *
+     * @param array $kernelArgsArray the argument set to flatten
+     *
+     * @return string
+     */
+    public static function flattenKernelArgs($kernelArgsArray)
+    {
+        $kernelArgs = [];
+        foreach ((array)$kernelArgsArray as $arg) {
+            if (is_array($arg)) {
+                if (empty($arg['value']) || empty($arg['active'])) {
+                    continue;
+                }
+                $arg = $arg['value'];
+            }
+            if (empty($arg)) {
+                continue;
+            }
+            $kernelArgs[] = preg_replace(
+                '#mode=debug|mode=onlydebug#i',
+                'isdebug=yes',
+                self::stripContentArgs($arg)
+            );
+        }
+
+        return implode(
+            ' ',
+            array_values(
+                array_unique(
+                    array_filter($kernelArgs)
+                )
+            )
+        );
+    }
+
+    /**
+     * The extraargs the chain arrived with, '' when there were none.
+     *
+     * Not every chain back into a flow carries them, and passing an unset
+     * key to stripos()/preg_match() emits a PHP warning straight into the
+     * iPXE script this class is building.
+     *
+     * @return string
+     */
+    protected static function _extraArgs()
+    {
+        return (string)self::requestParam('extraargs', '');
+    }
+
+    /**
+     * Whether a kernel-argument string asks for a shutdown when the task
+     * ends.
+     *
+     * stripos()'s arguments were the wrong way round at all five call sites
+     * this replaces: stripos('shutdown=1', $args) searches for the
+     * ARGUMENTS inside the literal, not the other way about. Two silent
+     * consequences, in opposite directions.
+     *
+     * A real 'shutdown=1 mode=debug' was never detected -- the ten-character
+     * literal cannot contain it -- so a custom iPXE menu entry that asks for
+     * a shutdown never produced one. Only an extraargs of EXACTLY
+     * 'shutdown=1' worked, by accident.
+     *
+     * And an empty string matches at offset 0, so the
+     * `false !== stripos(...)` spelling reported a shutdown for any task
+     * type with no kernel arguments at all. The four stock task types with
+     * empty ttKernelArgs are all routed elsewhere before reaching that
+     * test, which is why this has not been visible; a site-added task type,
+     * or a chain posting an empty extraargs, reaches it.
+     *
+     * @param string $args the argument string to test
+     *
+     * @return bool
+     */
+    protected static function _wantsShutdown($args)
+    {
+        $args = trim((string)$args);
+
+        return '' !== $args && false !== stripos($args, 'shutdown=1');
+    }
+
+    /**
+     * Whether a source other than the task's own flag asks for a shutdown
+     * (#2286), so the kernel line carries shutdownforced=1.
+     *
+     * FOS follows the server's task flag for the end-of-task power state,
+     * unless the line is forced. The task flag can change while the task
+     * runs. These sources are fixed at boot: the task type's kernel
+     * arguments, the chain's extraargs, FOG_KERNEL_ARGS and the host's
+     * kernel arguments. Each caller passes the sources its own kernel line
+     * carries. Both lines carry the host's arguments when the host is valid:
+     * taskKernelArgs() appends them, and the iPXE kernel line adds them for
+     * falseTasking() (a pending host). A hostless boot passes ''.
+     *
+     * @param string $taskTypeArgs the task type's kernel arguments
+     * @param string $extraArgs    the extraargs the chain arrived with
+     * @param string $kargs        the FOG_KERNEL_ARGS setting
+     * @param string $hostArgs     the host's kernel arguments, or ''
+     *
+     * @return bool
+     */
+    protected static function _shutdownForced(
+        $taskTypeArgs,
+        $extraArgs,
+        $kargs,
+        $hostArgs
+    ) {
+        return self::_wantsShutdown($taskTypeArgs)
+            || self::_wantsShutdown($extraArgs)
+            || self::_wantsShutdown($kargs)
+            || self::_wantsShutdown($hostArgs);
+    }
+}

@@ -1,0 +1,921 @@
+<?php
+/**
+ * Storage node handler class.
+ *
+ * PHP version 7.4+
+ *
+ * @category StorageNode
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\Items;
+
+use FOG\Base\FOGController;
+use FOG\Net\ContentToken;
+use FOG\Net\FOGURLRequests;
+use FOG\Router\Route;
+use FOG\Util\FOGLogPaths;
+
+/**
+ * Storage node handler class.
+ *
+ * @category StorageNode
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+class StorageNode extends FOGController
+{
+    /**
+     * stdClass property of Location URL
+     *
+     * @var string
+     */
+    public $location_url = '';
+    /**
+     * How long imagingBudgetMbps() keeps a link speed above 0, in seconds.
+     *
+     * @var int
+     */
+    const BUDGET_CACHE_SECONDS = 300;
+    /**
+     * How long imagingBudgetMbps() keeps a 0 (no answer), in seconds. Shorter,
+     * so a node that comes back is read again soon, and an old node is still
+     * not fetched on every pass.
+     *
+     * @var int
+     */
+    const BUDGET_MISS_CACHE_SECONDS = 60;
+    /**
+     * The timeout of the link speed fetch, in seconds.
+     *
+     * @var int
+     */
+    const BUDGET_FETCH_TIMEOUT = 5;
+    /**
+     * Builds the request object imagingBudgetMbps() fetches with. Null builds
+     * a new FOGURLRequests. A test sets a callable that returns a stub.
+     *
+     * @var callable|null
+     */
+    public static $urlRequestsFactory = null;
+    /**
+     * The clock of the budget cache. Null uses time(). A test sets a callable
+     * that returns a Unix time.
+     *
+     * @var callable|null
+     */
+    public static $now = null;
+    /**
+     * The link speeds imagingBudgetMbps() fetched: "<node id>|<dev>" =>
+     * speed (Mbit/s) and until (Unix time). Static, because the multicast
+     * manager builds a new StorageNode on each check.
+     *
+     * @var array
+     */
+    private static $_budgetCache = [];
+    /**
+     * The storage node table.
+     *
+     * @var string
+     */
+    protected $databaseTable = 'nfsGroupMembers';
+    /**
+     * The storage node fields and common names.
+     *
+     * @var array
+     */
+    protected $databaseFields = [
+        'id' => 'ngmID',
+        'name' => 'ngmMemberName',
+        'description' => 'ngmMemberDescription',
+        'isMaster' => 'ngmIsMasterNode',
+        'storagegroupID' => 'ngmGroupID',
+        'isEnabled' => 'ngmIsEnabled',
+        'isGraphEnabled' => 'ngmGraphEnabled',
+        'path' => 'ngmRootPath',
+        'ftppath' => 'ngmFTPPath',
+        'bitrate' => 'ngmMaxBitrate',
+        'helloInterval' => 'ngmHelloInterval',
+        'snapinpath' => 'ngmSnapinPath',
+        'sslpath' => 'ngmSSLPath',
+        'ip' => 'ngmHostname',
+        'maxClients' => 'ngmMaxClients',
+        'user' => 'ngmUser',
+        'pass' => 'ngmPass',
+        'key' => 'ngmKey',
+        'interface' => 'ngmInterface',
+        'bandwidth' => 'ngmBandwidthLimit',
+        'webroot' => 'ngmWebroot',
+        'graphcolor' => 'ngmGraphColor',
+        'sshport' => 'ngmSshPort',
+        'ftpport' => 'ngmFtpPort',
+        // Mbit/s. 0 uses the link speed the node reports (#2471).
+        'imagingBudget' => 'ngmImagingBudget',
+        // The base64 sha256 of the node's web certificate public key, the
+        // form curl --pinnedpubkey takes. Written by service/nodecert.php.
+        'tlsPin' => 'ngmTlsPin',
+        // 1 serves images over HTTPS from this node (ADR 0046).
+        'serveHttps' => 'ngmServeHttps',
+        // 1 pulls the group's verified images from its master over HTTPS
+        // instead of taking the FTP push (ADR 0046, step 2).
+        'pullHttps' => 'ngmPullHttps'
+    ];
+    /**
+     * The required fields.
+     *
+     * @var array
+     */
+    protected $databaseFieldsRequired = [
+        'ip',
+        'path',
+        'ftppath',
+        'user',
+        'pass'
+    ];
+    /**
+     * Additional fields.
+     *
+     * @var array
+     */
+    protected $additionalFields = [
+        'images',
+        'snapinfiles',
+        'logfiles',
+        'usedtasks',
+        'storagegroup',
+        'location_url',
+        'online'
+    ];
+    /**
+     * Database -> Class field relationships
+     *
+     * @var array
+     */
+    protected $databaseFieldClassRelationships = [
+        'StorageGroup' => [
+            'id',
+            'storagegroupID',
+            'storagegroup'
+        ]
+    ];
+    protected $sqlQueryStr = "SELECT `%s`,`ngID`,`ngName`
+        FROM `%s`
+        LEFT OUTER JOIN `nfsGroups`
+        ON `nfsGroupMembers`.`ngmGroupID` = `nfsGroups`.`ngID`
+        %s
+        %s
+        %s";
+    /**
+     * ngID/ngName are deliberately NOT selected here, unlike the row query.
+     *
+     * These are pure aggregates with no GROUP BY, so selecting bare columns
+     * alongside COUNT() is only legal while ONLY_FULL_GROUP_BY is off -- and it
+     * is on by default in MySQL 5.7+ and 8. Where it is on, both queries error
+     * outright, complex() reads a missing row 0 and the grid ends up with a
+     * record count of zero: the same collapsed-to-one-row rendering the storage
+     * GROUP count bug produced (see storagegroup.class.php), reached a
+     * different way. Nothing consumed the two columns in any case -- only
+     * [0][0], the count, is ever read.
+     */
+    protected $sqlFilterStr = "SELECT COUNT(`%s`)
+        FROM `%s`
+        LEFT OUTER JOIN `nfsGroups`
+        ON `nfsGroupMembers`.`ngmGroupID` = `nfsGroups`.`ngID`
+        %s";
+    protected $sqlTotalStr = "SELECT COUNT(`%s`)
+        FROM `%s`
+        LEFT OUTER JOIN `nfsGroups`
+        ON `nfsGroupMembers`.`ngmGroupID` = `nfsGroups`.`ngID`";
+    /**
+     * Gets an item from the key sent, if no key all object data is returned.
+     *
+     * @param mixed $key the key to get
+     *
+     * @return mixed the field value; the path keys return trimmed strings
+     */
+    public function get($key = '')
+    {
+        $pathvars = [
+            'path',
+            'ftppath',
+            'snapinpath',
+            'sslpath',
+            'webroot'
+        ];
+        if (in_array($key, $pathvars)) {
+            if (trim(parent::get($key)) === '/') {
+                return parent::get($key);
+            }
+            return rtrim(parent::get($key), '/');
+        }
+        if ($key === 'pass') {
+            return parent::get($key);
+        }
+        $loaders = [
+            'snapinfiles' => 'getSnapinfiles',
+            'images' => 'getImages',
+            'logfiles' => 'getLogfiles'
+        ];
+        if (in_array($key, array_keys($loaders))
+            && !array_key_exists($key, $this->data)
+        ) {
+            if (!$this->get('online')) {
+                return parent::get($key);
+            }
+            $func = $loaders[$key];
+            $this->{$func}();
+        }
+
+        return parent::get($key);
+    }
+    /**
+     * Loads the log files available on this node.
+     *
+     * @return void
+     */
+    public function getLogfiles()
+    {
+        $paths = array_values(
+            array_filter(
+                $this->_getData('logfiles')
+            )
+        );
+        @natcasesort($paths);
+        $this->set('logfiles', (array)$paths);
+    }
+    /**
+     * Get the storage group of this node.
+     *
+     * @return object
+     */
+    public function getStorageGroup()
+    {
+        return $this->get('storagegroup');
+    }
+    /**
+     * The SSH port to use for this node.
+     *
+     * The node's own port when set, else FOG_SSH_PORT, else 22. 0 on the
+     * node means "use the global setting".
+     *
+     * @return int
+     */
+    public function sshPort()
+    {
+        return self::resolveSshPort(parent::get('sshport'));
+    }
+    /**
+     * The FTP port to use for this node.
+     *
+     * The node's own port when set, else FOG_FTP_PORT, else 21. 0 on the
+     * node means "use the global setting".
+     *
+     * @return int
+     */
+    public function ftpPort()
+    {
+        return self::resolveFtpPort(parent::get('ftpport'));
+    }
+    /**
+     * Resolve an SSH port from a node's stored value.
+     *
+     * Public and static so a caller that holds only a router row (a plain
+     * object from Route::getItem()/getList(), not a StorageNode) resolves the
+     * port by the same rule as sshPort(). Owns the setting name and default.
+     *
+     * @param mixed $nodePort The node's stored port; 0 means "use the setting".
+     *
+     * @return int The node port, else FOG_SSH_PORT, else 22.
+     */
+    public static function resolveSshPort($nodePort)
+    {
+        return self::_resolvePort($nodePort, 'FOG_SSH_PORT', 22);
+    }
+    /**
+     * Resolve an FTP port from a node's stored value.
+     *
+     * Same as resolveSshPort(), for FTP.
+     *
+     * @param mixed $nodePort The node's stored port; 0 means "use the setting".
+     *
+     * @return int The node port, else FOG_FTP_PORT, else 21.
+     */
+    public static function resolveFtpPort($nodePort)
+    {
+        return self::_resolvePort($nodePort, 'FOG_FTP_PORT', 21);
+    }
+    /**
+     * Resolve a port: node value, then global setting, then default.
+     *
+     * @param mixed  $nodePort The node's stored port; 0 means "use the setting".
+     * @param string $setting  The global setting used when the node has none.
+     * @param int    $default  Used when neither value is a valid port.
+     *
+     * @return int
+     */
+    private static function _resolvePort($nodePort, $setting, $default)
+    {
+        foreach ([$nodePort, self::getSetting($setting)] as $port) {
+            $port = (int)$port;
+            if ($port >= 1 && $port <= 65535) {
+                return $port;
+            }
+        }
+        return $default;
+    }
+    /**
+     * Loads the online status for us.
+     *
+     * @return void
+     */
+    public function loadOnline()
+    {
+        // FOG reaches a node two ways and both count as "up": ssh for the
+        // transfers, and http(s) for everything _getData() asks for -- the
+        // image, snapin and log file listings all come from
+        // <proto>://<ip>/fog/status/getfiles.php. Probing only ssh reported a
+        // node offline that FOG was in the middle of talking to over http,
+        // which is what a NAS with ssh switched off looks like (forums
+        // 18217). Try ssh first because it is the transport tasking needs,
+        // then fall back rather than declaring the node dead on one port.
+        //
+        // sshPort() resolves this node's own port, then FOG_SSH_PORT, then
+        // 22; hardcoding 22 reported every node offline whenever ssh was
+        // moved (forums 18210, 18303).
+        //
+        // One second, not 0.1. A tenth of a second is inside the noise for a
+        // switched network and a NAS that has to wake a disk, so the probe
+        // was answering "offline" for hosts that were merely unhurried. 1.5
+        // used a second here and additionally floored anything below one.
+        $ip = $this->get('ip');
+        // A node at one of this process's own addresses is this machine, so
+        // it is reachable without asking. Asking cost an sshd "Connection
+        // closed" line on every read, and the daemons read their own master
+        // node every pass (#1806). Only addresses already known are used:
+        // the daemons fill self::$ips at startup, while a web request
+        // usually has not and still probes, because working them out runs a
+        // reverse lookup per address.
+        if (count(self::$ips ?: []) > 0
+            && in_array(self::resolveHostname($ip), self::$ips, true)
+        ) {
+            $this->set('online', true);
+            return;
+        }
+        $test = self::$FOGURLRequests->isAvailable($ip, 1, $this->sshPort());
+        $online = array_shift($test);
+        if (!$online) {
+            $webPort = 'https' === self::$httpproto ? 443 : 80;
+            $test = self::$FOGURLRequests->isAvailable($ip, 1, $webPort);
+            $online = array_shift($test);
+        }
+        $this->set('online', $online);
+    }
+    /**
+     * Load the location url for us.
+     *
+     * @return void
+     */
+    public function loadLocation_url()
+    {
+        // Bracket an IPv6 literal: the node address is the host part of a URL.
+        $this->location_url = sprintf(
+            '%s://%s/%s',
+            self::$httpproto,
+            self::urlHost($this->get('ip')),
+            $this->get('webroot')
+        );
+        $this->set('location_url', $this->location_url);
+    }
+    /**
+     * Loads the storage group for this node.
+     *
+     * @return void;
+     */
+    public function loadStoragegroup()
+    {
+        $this->set('storagegroup', new StorageGroup($this->get('storagegroupID')));
+    }
+    /**
+     * Get the node failure.
+     *
+     * @param int $Host the host id
+     *
+     * @return bool true while a failure for this host is still in force
+     */
+    public function getNodeFailure($Host)
+    {
+        $Failures = Route::getList(
+            'nodefailure',
+            [
+                'hostID' => $Host,
+                'storagenodeID' => $this->get('id')
+            ]
+        );
+        foreach ($Failures as &$Failed) {
+            $curr = self::niceDate();
+            $prev = self::niceDate($Failed->failureTime);
+            if ($curr < $prev) {
+                return true;
+            }
+            unset($Failed);
+        }
+        return false;
+    }
+    /**
+     * Get's the storage node snapins, logfiles, and images
+     * in a single multi call rather than three individual calls.
+     *
+     * @param string $item The item to get.
+     *
+     * @return void
+     */
+    private function _getData($item)
+    {
+        if (!$this->get('online')) {
+            return;
+        }
+        // Owned by FOGLogPaths, which getfiles.php reads too -- the two used
+        // to be separate copies that had to agree, with nothing checking.
+        $logPaths = FOGLogPaths::directories();
+        $items = [
+            'images' => urlencode($this->get('path')),
+            'snapinfiles' => urlencode($this->get('snapinpath')),
+            'logfiles' => urlencode(implode(':', $logPaths))
+        ];
+        if (!array_key_exists($item, $items)) {
+            return;
+        }
+        $imagePaths = [$this->get('path')];
+        $snapinPaths = [$this->get('snapinpath')];
+        $validPaths = array_merge(
+            $imagePaths,
+            $snapinPaths,
+            $logPaths
+        );
+        $pathTest = preg_grep(
+            '#'
+            . str_replace(':', '|', urldecode($items[$item]))
+            . '#',
+            $validPaths
+        );
+        if (count($pathTest ?: []) < 1) {
+            return [];
+        }
+        $url = sprintf(
+            '%s://%s/fog/status/getfiles.php?path=%s',
+            self::$httpproto,
+            // Bracket an IPv6 literal: URL host part.
+            self::urlHost($this->get('ip')),
+            rtrim($items[$item], DS)
+        );
+        $response = self::$FOGURLRequests->process(
+            $url,
+            'GET',
+            null,
+            false,
+            false,
+            false,
+            false,
+            false
+        );
+        // array_values, because preg_grep PRESERVES KEYS. Every entry it
+        // filters out leaves a gap, and json_encode renders an array with
+        // gaps as an OBJECT -- so `snapinfiles` reached API clients as
+        // {"0":"a","2":"b"} whenever the node held anything matching the
+        // filter, while `images` looked fine only because it is mapped
+        // through Route::getIds() and rebuilt on the way out.
+        return array_values(
+            preg_grep(
+                '#dev|postdownloadscripts|ssl#',
+                json_decode($response[0], true) ?? [],
+                PREG_GREP_INVERT
+            )
+        );
+    }
+    /**
+     * Loads the snapins available on this node.
+     *
+     * @return void
+     */
+    public function getSnapinfiles()
+    {
+        $response = $this->_getData('snapinfiles');
+        $values = array_map('basename', (array)$response);
+        $this->set('snapinfiles', $values);
+    }
+    /**
+     * Loads the images available on this node.
+     *
+     * @return void
+     */
+    public function getImages()
+    {
+        $response = $this->_getData('images');
+        $values = array_map('basename', (array)$response);
+        // 'image', not 'storagenode'. These are image DIRECTORY basenames
+        // read off the node; a storagenode's own `path` is the share root
+        // (/images) on every node FOG has ever installed, so the lookup
+        // could never match and this field was always []. dev-branch still
+        // carries the original getSubObjectIDs('Image', ...) -- the class
+        // name was lost when this call moved to Route::getIds().
+        $values = Route::getIds(
+            'image',
+            ['path' => $values]
+        );
+        $this->set('images', $values);
+    }
+    /**
+     * Gets this node's load of clients.
+     *
+     * @return float
+     */
+    public function getClientLoad()
+    {
+        if ($this->getUsedSlotCount() + $this->getQueuedSlotCount() < 0) {
+            return 0;
+        }
+        if ($this->get('maxClients') < 1) {
+            return 0;
+        }
+        return (float) (
+            $this->getUsedSlotCount() + $this->getQueuedSlotCount()
+        ) / $this->get('maxClients');
+    }
+    /**
+     * Load used tasks.
+     *
+     * @return void
+     */
+    protected function loadUsedtasks()
+    {
+        // explode() always returns at least one element -- on an unset or
+        // blank setting it returns [''] -- so the old `count($used) < 1`
+        // guard could never be true and this fallback had never run. Which
+        // is just as well: TaskType::DEPLOY_CAPTURE does not exist, so
+        // reaching it would have been fatal. 1/15/17 is what the setting
+        // ships as (schema step 142) and what StorageGroup falls back to.
+        $used = array_values(
+            array_filter(
+                explode(',', (string) self::getSetting('FOG_USED_TASKS')),
+                static function ($taskTypeId) {
+                    return trim($taskTypeId) !== '';
+                }
+            )
+        );
+        if (count($used) < 1) {
+            $used = [
+                TaskType::DEPLOY,
+                TaskType::DEPLOY_DEBUG,
+                TaskType::DEPLOY_NO_SNAPINS
+            ];
+        }
+        $this->set('usedtasks', $used);
+    }
+    /**
+     * Gets this node's used count.
+     *
+     * @return int
+     */
+    public function getUsedSlotCount()
+    {
+        return $this->_slotCount(self::getProgressState());
+    }
+    /**
+     * Gets the queued hosts on this node.
+     *
+     * @return int
+     */
+    public function getQueuedSlotCount()
+    {
+        return $this->_slotCount(self::getQueuedStates());
+    }
+    /**
+     * Counts this node's slots in the given task state(s).
+     *
+     * A task takes one slot on the node it records, except a multicast task.
+     * A multicast SESSION takes ONE slot, on the master node of the session's
+     * storage group, whatever number of hosts it serves:
+     *   - The per-task count leaves MULTICAST out of its type list. A
+     *     queued multicast task made for one host carries the group's optimal
+     *     node until check-in rewrites it to the master, and counting the
+     *     tasks would add one slot per host besides.
+     *   - The sessions are found from the multicast tasks of ALL nodes, then
+     *     counted once each (DISTINCT msID), when this node is the master of
+     *     the session's group. Only when Multicast is one of the used task
+     *     types (FOG_USED_TASKS); it is not by default.
+     *
+     * @param int|array $states The task state id(s).
+     *
+     * @return int
+     */
+    private function _slotCount($states)
+    {
+        $usedtasks = $this->get('usedtasks');
+        $taskTypes = array_values(
+            array_filter(
+                $usedtasks,
+                static function ($typeID) {
+                    return (int)$typeID !== TaskType::MULTICAST;
+                }
+            )
+        );
+        // With no type left, skip the count: an empty filter matches
+        // nothing, so the query would only cost a round trip.
+        $countTasks = 0;
+        if (count($taskTypes) > 0) {
+            $countTasks = Route::getCount(
+                'task',
+                [
+                    'stateID' => $states,
+                    'storagenodeID' => $this->get('id'),
+                    'typeID' => $taskTypes
+                ]
+            );
+        }
+        if (!in_array(TaskType::MULTICAST, array_map('intval', (array)$usedtasks), true)
+            || '1' !== (string)$this->get('isMaster')
+            || '1' !== (string)$this->get('isEnabled')
+        ) {
+            return $countTasks;
+        }
+        $taskids = Route::getIds(
+            'task',
+            [
+                'stateID' => $states,
+                'typeID' => TaskType::MULTICAST
+            ]
+        );
+        $msids = array_unique(
+            (array)Route::getIds(
+                'multicastsessionassociation',
+                ['taskID' => $taskids],
+                'msID'
+            )
+        );
+        if (count($msids) < 1) {
+            return $countTasks;
+        }
+        // The sessions this node's group serves.
+        $mine = Route::getIds(
+            'multicastsession',
+            [
+                'id' => array_values($msids),
+                'storagegroupID' => $this->get('storagegroupID')
+            ]
+        );
+        return $countTasks + count((array)$mine);
+    }
+    /**
+     * The host of each unicast deploy that runs on this node now (#2506).
+     *
+     * One host id per in-progress task that records this node and has a
+     * deploy type. MULTICAST is left out: a session counts once, by its own
+     * rate, through MulticastManager::runningDemands(). A task with no host
+     * gives 0. No dedupe: each task is one transfer.
+     *
+     * @return array<int>
+     */
+    public function runningDeployHostIDs(): array
+    {
+        // TaskType::DEPLOYTASKS is the list TaskType::isDeploy(true) returns.
+        $types = array_values(
+            array_diff(TaskType::DEPLOYTASKS, [TaskType::MULTICAST])
+        );
+        return array_map(
+            'intval',
+            (array)Route::getIds(
+                'task',
+                [
+                    'stateID' => self::getProgressState(),
+                    'storagenodeID' => $this->get('id'),
+                    'typeID' => $types
+                ],
+                'hostID'
+            )
+        );
+    }
+    /**
+     * The imaging bandwidth budget of this node, in Mbit/s (#2471).
+     *
+     * The admin's Imaging Bandwidth Budget when it is above 0. Else the link
+     * speed of $dev that the node reports in status/bandwidth.php, which a
+     * new FOGURLRequests fetches with a 5 second timeout: https first, then
+     * http, because under the CLI self::$httpproto is always http and the
+     * client follows no redirect. The fetch sends no credentials.
+     *
+     * The answer is cached per node and $dev: a speed above 0 for
+     * BUDGET_CACHE_SECONDS, a 0 for BUDGET_MISS_CACHE_SECONDS.
+     *
+     * @param string $dev The interface the sender uses
+     *                    (MulticastTask::getInterface()). An address, such as
+     *                    an IPv6 literal, is not an interface name.
+     *
+     * @return int 0 when the budget is unknown: an old node that reports no
+     *             speed, a failed fetch, a 401, bad JSON, or a $dev that is
+     *             not a plain interface name.
+     */
+    public function imagingBudgetMbps(string $dev): int
+    {
+        $budget = (int)$this->get('imagingBudget');
+        if ($budget > 0) {
+            return $budget;
+        }
+        // An IPv6 session's interface is the node's address. It names no
+        // sysfs entry, and it is not put in a URL.
+        if (!preg_match('/^[A-Za-z0-9._-]+$/', $dev)) {
+            return 0;
+        }
+        $now = null === self::$now
+            ? time()
+            : (int)call_user_func(self::$now);
+        $key = (int)$this->get('id') . '|' . $dev;
+        $cached = self::$_budgetCache[$key] ?? null;
+        if (null !== $cached && $now < $cached['until']) {
+            return $cached['speed'];
+        }
+        $speed = $this->_fetchLinkSpeed($dev);
+        self::$_budgetCache[$key] = [
+            'speed' => $speed,
+            'until' => $now + (
+                $speed > 0
+                ? self::BUDGET_CACHE_SECONDS
+                : self::BUDGET_MISS_CACHE_SECONDS
+            )
+        ];
+        return $speed;
+    }
+    /**
+     * Fetches the link speed of $dev from this node's status/bandwidth.php.
+     *
+     * A new request object, so the shared self::$FOGURLRequests keeps its
+     * own timeout.
+     *
+     * @param string $dev A plain interface name.
+     *
+     * @return int The speed in Mbit/s; 0 when no answer has one.
+     */
+    private function _fetchLinkSpeed(string $dev): int
+    {
+        /** @var FOGURLRequests $requests */
+        $requests = null === self::$urlRequestsFactory
+            ? new FOGURLRequests()
+            : call_user_func(self::$urlRequestsFactory);
+        foreach (['https', 'http'] as $proto) {
+            $url = sprintf(
+                '%s://%s/fog/status/bandwidth.php?dev=%s',
+                $proto,
+                // Bracket an IPv6 literal: URL host part.
+                self::urlHost($this->get('ip')),
+                rawurlencode($dev)
+            );
+            // No auth, no callback, no file: '' and false are "none".
+            $response = $requests->process(
+                $url,
+                'GET',
+                null,
+                false,
+                false,
+                '',
+                '',
+                self::BUDGET_FETCH_TIMEOUT
+            );
+            $answer = json_decode((string)($response[0] ?? ''), true);
+            // A failed fetch, a 401 page, bad JSON and an old node with no
+            // speed key all try the next protocol, then give 0.
+            if (is_array($answer)
+                && array_key_exists('speed', $answer)
+                && is_numeric($answer['speed'])
+            ) {
+                return max(0, (int)$answer['speed']);
+            }
+        }
+        return 0;
+    }
+    /**
+     * Whether this node pulls an image from its master over HTTPS (ADR 0046,
+     * step 2).
+     *
+     * The master skips the FTP push of the image to this node when this is
+     * true, the node's own replicator pulls it, and service/content.php
+     * serves it to this node. All three ask pullEligible(), so they cannot
+     * disagree. The facts are read from the database on each call, so a
+     * long-lived caller sees a switch turned off at once.
+     *
+     * @param Image $image The image.
+     *
+     * @return bool
+     */
+    public function pullsImageOverHttps(Image $image): bool
+    {
+        return self::pullEligible(
+            (int)$this->get('id'),
+            (int)$image->get('id'),
+            [ContentToken::class, 'rows']
+        );
+    }
+    /**
+     * The eligibility rule of an HTTPS pull. True when all hold:
+     *
+     *  - the node is enabled, is not a master, has pullHttps = 1, and its
+     *    ip is an IP address, not a host name;
+     *  - its group's master (groupMasterRow()) is enabled, has
+     *    serveHttps = 1 and a non-empty tlsPin;
+     *  - the image is enabled, toReplicate = 1, and associated with the
+     *    node's group;
+     *  - imageVerifications has a row for the master, the image and the
+     *    image's current generation with ivState = 'verified'.
+     *
+     * @param int      $nodeID  The receiving node.
+     * @param int      $imageID The image.
+     * @param callable $rows    fn(string $sql, array $binds): array, as
+     *                          ContentToken::rows().
+     *
+     * @return bool
+     */
+    public static function pullEligible(
+        int $nodeID,
+        int $imageID,
+        callable $rows
+    ): bool {
+        $node = $rows(
+            'SELECT `ngmIsEnabled`, `ngmIsMasterNode`, `ngmPullHttps`, '
+            . '`ngmGroupID`, `ngmHostname` FROM `nfsGroupMembers` '
+            . 'WHERE `ngmID` = :id',
+            [':id' => $nodeID]
+        )[0] ?? null;
+        // A node registered by host name: the master refuses its every
+        // request (ContentEndpoint::_nodeRequest() matches an IP literal),
+        // so it keeps the FTP push instead of pulling nothing.
+        if (null === $node
+            || 1 !== (int)$node['ngmIsEnabled']
+            || 1 === (int)$node['ngmIsMasterNode']
+            || 1 !== (int)$node['ngmPullHttps']
+            || !filter_var(trim((string)$node['ngmHostname']), FILTER_VALIDATE_IP)
+        ) {
+            return false;
+        }
+        $groupID = (int)$node['ngmGroupID'];
+        $master = self::groupMasterRow($groupID, $rows);
+        if (null === $master
+            || 1 !== (int)$master['ngmServeHttps']
+            || '' === trim((string)$master['ngmTlsPin'])
+        ) {
+            return false;
+        }
+        $image = $rows(
+            'SELECT `imageEnabled`, `imageReplicate`, `imageGeneration` '
+            . 'FROM `images` WHERE `imageID` = :id',
+            [':id' => $imageID]
+        )[0] ?? null;
+        if (null === $image
+            || 1 !== (int)$image['imageEnabled']
+            || 1 !== (int)$image['imageReplicate']
+        ) {
+            return false;
+        }
+        $assoc = $rows(
+            'SELECT `igaID` FROM `imageGroupAssoc` '
+            . 'WHERE `igaImageID` = :image AND `igaStorageGroupID` = :group',
+            [':image' => $imageID, ':group' => $groupID]
+        );
+        if (count($assoc) < 1) {
+            return false;
+        }
+        $verified = $rows(
+            'SELECT `ivID` FROM `imageVerifications` '
+            . 'WHERE `ivImageID` = :image AND `ivNodeID` = :node '
+            . 'AND `ivGeneration` = :gen AND `ivState` = \'verified\'',
+            [
+                ':image' => $imageID,
+                ':node' => (int)$master['ngmID'],
+                ':gen' => (int)$image['imageGeneration'],
+            ]
+        );
+        return count($verified) > 0;
+    }
+    /**
+     * The master of a storage group: its enabled master record with the
+     * lowest id. A group normally has one.
+     *
+     * @param int      $groupID The storage group.
+     * @param callable $rows    fn(string $sql, array $binds): array.
+     *
+     * @return array|null ngmID, ngmHostname, ngmWebroot, ngmServeHttps and
+     *                    ngmTlsPin; null when the group has no enabled master
+     */
+    public static function groupMasterRow(int $groupID, callable $rows): ?array
+    {
+        return $rows(
+            'SELECT `ngmID`, `ngmHostname`, `ngmWebroot`, `ngmServeHttps`, '
+            . '`ngmTlsPin` FROM `nfsGroupMembers` '
+            . 'WHERE `ngmGroupID` = :group AND `ngmIsMasterNode` = \'1\' '
+            . 'AND `ngmIsEnabled` = \'1\' ORDER BY `ngmID` LIMIT 1',
+            [':group' => $groupID]
+        )[0] ?? null;
+    }
+}

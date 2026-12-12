@@ -1,0 +1,154 @@
+# On push [1]
+# [1] https://docs.github.com/en/actions/using-workflows/events-that-trigger-workflows
+on: [push]
+jobs:
+  rescuezilla-iso-build:
+    # The build bot OS environment does not really matter, as the docker image
+    # provides the primary host environment for the build. However, a more recent
+    # OS provides a more recent Docker release, which means additional Docker
+    # functionality.
+    # Launches Docker container to act as 'host system'. See BUILD.ISO.IMAGE.md for more information.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # The hosted runner has too little free disk to keep every ISO built in
+      # this job, so delete large preinstalled toolchains the build never uses.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost \
+            /usr/share/swift /usr/local/julia* /opt/microsoft /opt/google
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v2
+        with:
+          submodules: recursive
+          lfs: true
+          fetch-depth: 0
+
+      # Extract human-readable version string from the most recent CHANGELOG entry
+      - run: echo "RESCUEZILLA_RELEASE_NAME=\"$(git grep -h -E -o '[a-zA-Z].*)' CHANGELOG | head -1)\"" >> $GITHUB_ENV
+      # Get deb package version using same command from its build scripts
+      - run: echo "DEB_VERSION=$(git describe --tags  --match='[0-9].[0-9]*' --abbrev=0)" >> $GITHUB_ENV
+
+      - name: Generate release notes (and set default release in notes)
+        if: github.event_name == 'push' && contains(github.ref, 'refs/tags/')
+        run: |
+          cd src/scripts/update
+          chmod +x generate-release-notes.sh
+          ./generate-release-notes.sh ${{github.ref_name}} "oracular" > /tmp/release-notes.md
+          echo "RELEASE_DATE=$(date '+%Y-%m-%d')" >> $GITHUB_ENV
+
+      - name: Build Docker image
+        run: make docker-build
+
+      - name: Launch Docker container
+        run: make docker-run
+
+      - name: Trust the git folder
+        run: make docker-add-safe-directory
+
+      - name: Run linting within the Docker container
+        run: make docker-check
+
+      - name: Run unit tests within the Docker container
+        run: make docker-test
+
+      - name: Create completed artifacts folder
+        run: mkdir completed-artifacts/
+
+      - run: make docker-status
+      - name: Make DEB package
+        run: make docker-deb
+      - run: sudo mv build/rescuezilla_${{env.DEB_VERSION}}-1_all.deb completed-artifacts/rescuezilla_${{env.DEB_VERSION}}-1_all.deb
+
+      - run: make docker-status
+      - name: Make Ubuntu 25.10 (Questing) ISO
+        run: make docker-questing
+      - run: sudo mv build/rescuezilla.amd64.questing.iso completed-artifacts/rescuezilla-${{github.ref_name}}-64bit.questing.iso
+      - run: sudo make clean-all
+      - run: df -h /
+
+      - run: make docker-status
+      - name: Make Ubuntu 26.04 LTS (Resolute) ISO
+        run: make docker-resolute
+      - run: sudo mv build/rescuezilla.amd64.resolute.iso completed-artifacts/rescuezilla-${{github.ref_name}}-64bit.resolute.iso
+      - run: sudo make clean-all
+      - run: df -h /
+
+      - run: make docker-status
+      - name: Make Ubuntu 24.04 LTS (Noble) ISO
+        run: make docker-noble
+      - run: sudo mv build/rescuezilla.amd64.noble.iso completed-artifacts/rescuezilla-${{github.ref_name}}-64bit.noble.iso
+      - run: sudo make clean-all
+      - run: df -h /
+
+      - run: make docker-status
+      - name: Make Ubuntu 24.10 (Oracular) ISO
+        run: make docker-oracular
+      - run: sudo mv build/rescuezilla.amd64.oracular.iso completed-artifacts/rescuezilla-${{github.ref_name}}-64bit.oracular.iso
+      - run: sudo make clean-all
+      - run: df -h /
+
+      - name: Create checksums for ISO images
+        run: cd completed-artifacts && sudo ../src/scripts/create-iso-checksums.sh rescuezilla_${{env.DEB_VERSION}}-1_all.deb  rescuezilla-${{github.ref_name}}-*.iso
+
+      - name: Upload release assets (on tag push)
+        uses: softprops/action-gh-release@v1
+        if: github.event_name == 'push' && contains(github.ref, 'refs/tags/')
+        with:
+          name: v${{github.ref_name}} (${{env.RELEASE_DATE}})
+          body_path: /tmp/release-notes.md
+          files: |
+            completed-artifacts/*SUM
+            completed-artifacts/rescuezilla_${{env.DEB_VERSION}}-1_all.deb
+            completed-artifacts/rescuezilla-${{github.ref_name}}-*.iso
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Upload GitHub Action workflow *artifacts*. Note "artifacts" are a different concept to GitHub release rssets. The former is available on each GitHub Actions
+      # workflow run. The latter is associated with only a pushed tag.
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUM
+          path: completed-artifacts/SHA256SUM
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MD5SUM
+          path: completed-artifacts/MD5SUM
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA1SUM
+          path: completed-artifacts/SHA1SUM
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rescuezilla_${{env.DEB_VERSION}}-1_all.deb
+          path: completed-artifacts/rescuezilla_${{env.DEB_VERSION}}-1_all.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rescuezilla-${{github.ref_name}}-64bit.oracular.iso
+          path: completed-artifacts/rescuezilla-${{github.ref_name}}-64bit.oracular.iso
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rescuezilla-${{github.ref_name}}-64bit.questing.iso
+          path: completed-artifacts/rescuezilla-${{github.ref_name}}-64bit.questing.iso
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rescuezilla-${{github.ref_name}}-64bit.resolute.iso
+          path: completed-artifacts/rescuezilla-${{github.ref_name}}-64bit.resolute.iso
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rescuezilla-${{github.ref_name}}-64bit.noble.iso
+          path: completed-artifacts/rescuezilla-${{github.ref_name}}-64bit.noble.iso
+

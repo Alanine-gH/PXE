@@ -1,0 +1,2230 @@
+<?php
+/**
+ * A stub FOG runtime just large enough to render IpxeBootMenu's iPXE output.
+ *
+ * IpxeBootMenu extends FOGBase and reaches storage only through FOGBase's statics
+ * and the Route facade, so replacing those two replaces the entire world it
+ * can see. Nothing here talks to MySQL, the network, or the filesystem outside
+ * a caller-supplied BASEPATH, which is what lets the boot menu be rendered
+ * byte-for-byte in a test.
+ *
+ * Fidelity notes -- these are the places where a lazy stub would silently
+ * produce the wrong golden file:
+ *
+ * 1. getSetting() has two shapes. A string key returns one value or null; an
+ *    array of keys returns one entry per key IN THE ORDER ASKED FOR, null for
+ *    a row that does not exist. IpxeBootMenu destructures the array form
+ *    positionally with list(), so both the ordering and the never-skip rule
+ *    are load-bearing. The stub reproduces them, and additionally throws on a
+ *    key with no fixture: silently returning null for an unknown setting would
+ *    bake a plausible-looking but wrong golden file.
+ * 2. Route::getList() hands back objects with PUBLIC PROPERTIES ($Menu->name,
+ *    $StorageNode->ip), not get()-style models. RouteItem below is that shape;
+ *    using a get() model instead would fatal inside _menuItem().
+ * 3. fastmerge() and arrayInsertAfter() are copied verbatim from FOGBase --
+ *    fastmerge's numeric-vs-string key handling decides menu line ordering.
+ * 4. resolveHostname() never does DNS. A test that resolves a name is a test
+ *    that fails on an airplane.
+ *
+ * Everything lives in namespace FOG because bootmenu.class.php does; the
+ * class_alias at the foot of that file then re-exports IpxeBootMenu globally
+ * exactly as it does in production.
+ *
+ * Not a mock framework by design: the house style is a plain PHP script with
+ * an exit status, discovered by tests/run-all.sh.
+ */
+
+namespace FOG;
+
+// The one real class the menu needs (#198). It is pure -- no base class,
+// no globals, no database -- so the real file loads where everything else
+// here is a stub. The stubbed FOGBase is untouched by it.
+require_once dirname(__DIR__, 2) . '/packages/web/src/Base/SmbiosIdentity.php';
+// service/hostinfo.php's merge block calls it (#2193). Its forTask() and
+// normalize() are pure too; only recordChange() needs the runtime, and the
+// merge block never calls it.
+require_once dirname(__DIR__, 2) . '/packages/web/src/Util/DebugSshKeys.php';
+// The boot menu's display order (#2200). Pure, so IpxeBootMenu sorts with the
+// real rule here, not a copy of it.
+require_once dirname(__DIR__, 2) . '/packages/web/src/Util/PxeMenuOrder.php';
+
+// The one builder of the verification rows the real DeployPolicy reads (#2429).
+require_once __DIR__ . '/verify-rows.php';
+
+if (!defined('DS')) {
+    define('DS', DIRECTORY_SEPARATOR);
+}
+
+/*
+ * Route rows are plain stdClass objects, created with (object)[...].
+ *
+ * Not a class with __get: IpxeBootMenu::generateIpxeItems() builds its iPXE
+ * output by iterating the row -- foreach ($object as $property => $value) --
+ * which only sees genuinely public properties. A row backed by a private
+ * array with an accessor iterates as empty, so every `set hostname ...` line
+ * would silently vanish from the golden file and the host-info block would
+ * look correctly empty rather than broken.
+ */
+
+/**
+ * Generic record stub standing in for a FOGController model.
+ */
+class StubModel
+{
+    /**
+     * Backing field data.
+     *
+     * @var array
+     */
+    protected $data = [];
+    /**
+     * Instantiates the record.
+     *
+     * Deliberately untyped. FOGController accepts either an id or a field
+     * array, and callers now reach these stubs through a plain `new` rather
+     * than through the harness's getClass() switch, which used to do the
+     * `(array)` cast on the way past. Doing it here keeps what the switch
+     * produced rather than making every call site match the stub.
+     *
+     * @param mixed $data the field data, or the id
+     */
+    public function __construct($data = [])
+    {
+        $this->data = (array)$data;
+    }
+    /**
+     * A record is valid when it carries a non-zero id.
+     *
+     * @return bool
+     */
+    public function isValid()
+    {
+        return !empty($this->data['id']);
+    }
+    /**
+     * Reads a field.
+     *
+     * @param string $key the field to read
+     *
+     * @return mixed
+     */
+    public function get($key = '')
+    {
+        if ('' === $key) {
+            return $this->data;
+        }
+        return array_key_exists($key, $this->data) ? $this->data[$key] : '';
+    }
+    /**
+     * Writes a field.
+     *
+     * @param string $key   the field to write
+     * @param mixed  $value the value to write
+     *
+     * @return self
+     */
+    public function set($key, $value)
+    {
+        $this->data[$key] = $value;
+        return $this;
+    }
+    /**
+     * Persistence is a no-op; nothing here has a database.
+     *
+     * @return bool
+     */
+    public function save()
+    {
+        return true;
+    }
+    /**
+     * Destruction is a no-op.
+     *
+     * @return bool
+     */
+    public function destroy()
+    {
+        return true;
+    }
+    /**
+     * Property reads mirror get(), because 1.6 code freely uses both.
+     *
+     * @param string $name the field
+     *
+     * @return mixed
+     */
+    public function __get($name)
+    {
+        return $this->get($name);
+    }
+}
+
+/**
+ * MAC list stub. IpxeBootMenu stringifies this when logging the request.
+ */
+class StubMac extends StubModel
+{
+    /**
+     * Renders the MAC as IpxeBootMenu expects.
+     *
+     * @return string
+     */
+    public function __toString()
+    {
+        return (string)$this->get('mac');
+    }
+    /**
+     * Imaging-ignore flag, read only on the tasking path.
+     *
+     * @return bool
+     */
+    public function isImageIgnored()
+    {
+        return (bool)$this->get('ignored');
+    }
+}
+
+/**
+ * Task stub. The rendering scenarios use invalid tasks so getTasking()
+ * falls through to printDefault(), which is where the menu is built.
+ */
+class StubTask extends StubModel
+{
+    /**
+     * Whether this is a snapin-only tasking.
+     *
+     * @return bool
+     */
+    public function isSnapinTasking()
+    {
+        return (bool)$this->get('snapin');
+    }
+    /**
+     * Whether the task itself is a capture.
+     *
+     * Separate from TaskType::isCapture() on purpose -- getTasking() consults
+     * both, and a scenario needs to be able to disagree between them to reach
+     * the getMasterStorageNode() branch.
+     *
+     * @return bool
+     */
+    public function isCapture()
+    {
+        return (bool)$this->get('capture');
+    }
+    /**
+     * Whether the task is a debug task: a scenario switch, as isCapture() is.
+     *
+     * Which tasks count is the real model's rule, and
+     * tests/debug-ssh-keys.test.php checks it on the real classes. A
+     * scenario here only says yes or no (#2193).
+     *
+     * @return bool
+     */
+    public function isDebug()
+    {
+        return (bool)$this->get('debug');
+    }
+    /**
+     * Returns the task's type.
+     *
+     * @return TaskType
+     */
+    public function getTaskType()
+    {
+        return new TaskType((array)($this->data['tasktype'] ?? []));
+    }
+    /**
+     * Returns the image being deployed or captured.
+     *
+     * @return Image
+     */
+    public function getImage()
+    {
+        // The task's imageID names an image a scenario listed, as the real
+        // task loads its image by that column.
+        $imageID = $this->data['imageID'] ?? null;
+        if (null !== $imageID && isset(Route::$rows['imagesbyid'][$imageID])) {
+            return new Image($imageID);
+        }
+        return new Image((array)($this->data['image'] ?? []));
+    }
+    /**
+     * Returns the node the task records: the one its storagenodeID names.
+     *
+     * @return StorageNode
+     */
+    public function getStorageNode()
+    {
+        return new StorageNode($this->get('storagenodeID'));
+    }
+}
+
+/**
+ * Task type stub.
+ *
+ * The four is*() predicates are what steer getTasking(): whether an init is
+ * needed at all, whether a storage node is resolved as master or optimal, and
+ * whether the multicast session lookup runs.
+ */
+class TaskType extends StubModel
+{
+    /**
+     * The ids verifyCreds() names, as the real model declares them.
+     */
+    const DEPLOY = 1;
+    const DEBUG = 3;
+    const MULTICAST = 8;
+    const FIRMWARE_INVENTORY = 29;
+    const FIRMWARE_UPDATE = 30;
+    /**
+     * The names of the task types falseTasking() builds by id.
+     *
+     * @var array
+     */
+    private static $_names = [1 => 'Deploy', 8 => 'Multicast'];
+    /**
+     * Instantiates the type. `new TaskType(1)` is an id, and the real model
+     * loads its name from the row; here the id selects the name.
+     *
+     * @param mixed $data the field data, or the id
+     */
+    public function __construct($data = [])
+    {
+        parent::__construct($data);
+        if (is_int($data) && isset(self::$_names[$data])) {
+            $this->data['name'] = self::$_names[$data];
+        }
+    }
+    /**
+     * Whether the type images a disk.
+     *
+     * @return bool
+     */
+    public function isImagingTask()
+    {
+        return (bool)$this->get('imaging');
+    }
+    /**
+     * Whether the type is multicast.
+     *
+     * @return bool
+     */
+    public function isMulticast()
+    {
+        return (bool)$this->get('multicast');
+    }
+    /**
+     * Whether the type needs FOS booted.
+     *
+     * @return bool
+     */
+    public function isInitNeededTasking()
+    {
+        return (bool)$this->get('initneeded');
+    }
+    /**
+     * Whether the type captures rather than deploys.
+     *
+     * @return bool
+     */
+    public function isCapture()
+    {
+        return (bool)$this->get('capture');
+    }
+    /**
+     * Whether the type deploys: an imaging type that does not capture. A
+     * scenario switch, like the others (#2354: diskcheck= is for a deploy).
+     *
+     * @return bool
+     */
+    public function isDeploy()
+    {
+        return $this->isImagingTask() && !$this->isCapture();
+    }
+    /**
+     * Whether the type is a debug type: a scenario switch, as
+     * StubTask::isDebug() is (#2193).
+     *
+     * @return bool
+     */
+    public function isDebug()
+    {
+        return (bool)$this->get('debug');
+    }
+}
+
+/**
+ * Image stub, with the two type lookups getTasking() chains through.
+ */
+class Image extends StubModel
+{
+    /**
+     * Instantiates the image from its fields, or from an id a scenario named
+     * in Route::$rows['imagesbyid'].
+     *
+     * @param mixed $data the field data, or the id
+     */
+    public function __construct($data = [])
+    {
+        if (is_scalar($data) && isset(Route::$rows['imagesbyid'][$data])) {
+            $data = Route::$rows['imagesbyid'][$data] + ['id' => $data];
+        }
+        parent::__construct($data);
+    }
+    /**
+     * Returns the OS the image is for, with the family schema step 458
+     * seeds for that osID (windows 1-7 and 9-11, macos 8, linux 50 and 51,
+     * other 99).
+     *
+     * An image with no osID gets an OS with no id, as the real
+     * Image::getOS() does for an image whose osID matches no row. The
+     * family of an unlisted id is 'other', the column default.
+     *
+     * This table mirrors schema step 458's backfill.
+     * tests/schema-458-os-family-db.test.php is the gate for the real
+     * mapping.
+     *
+     * @return StubModel
+     */
+    public function getOS()
+    {
+        $osid = (int)$this->get('osID');
+        if ($osid < 1) {
+            return new StubModel([]);
+        }
+        if (in_array($osid, [1, 2, 3, 4, 5, 6, 7, 9, 10, 11], true)) {
+            $family = 'windows';
+        } elseif (8 === $osid) {
+            $family = 'macos';
+        } elseif (in_array($osid, [50, 51], true)) {
+            $family = 'linux';
+        } else {
+            $family = 'other';
+        }
+        return new StubModel(['id' => $osid, 'family' => $family]);
+    }
+    /**
+     * Mirrors Image::getOSFamily(): empty when the image has no valid OS.
+     *
+     * @return string
+     */
+    public function getOSFamily()
+    {
+        $OS = $this->getOS();
+        return $OS->isValid() ? $OS->get('family') : '';
+    }
+    /**
+     * Returns the image type (mps, mpa, n).
+     *
+     * @return StubModel
+     */
+    public function getImageType()
+    {
+        return new StubModel(['id' => 1, 'type' => $this->get('imagetype')]);
+    }
+    /**
+     * Returns the partition type (all, mbr, ...).
+     *
+     * A string, not an object: the real Image::getPartitionType() is
+     * getImagePartitionType()->get('type'), and getTasking() concatenates the
+     * result straight into imgPartitionType=. Returning an object here makes
+     * the render die with "could not be converted to string", which is how
+     * this was found.
+     *
+     * @return string
+     */
+    public function getPartitionType()
+    {
+        return (string)$this->get('partitiontype');
+    }
+    /**
+     * Returns the group a deploy reads from.
+     *
+     * @return StorageGroup
+     */
+    public function getStorageGroup()
+    {
+        return new StorageGroup(
+            ['id' => (int)($this->data['primaryGroupID'] ?? 1), 'name' => 'default']
+        );
+    }
+    /**
+     * Returns the group a capture writes to.
+     *
+     * @return StorageGroup
+     */
+    public function getPrimaryStorageGroup()
+    {
+        return new StorageGroup(['id' => 1, 'name' => 'default', 'primary' => true]);
+    }
+}
+
+/**
+ * Storage group stub.
+ *
+ * Both getters return the same node deliberately: which one getTasking()
+ * calls is the behavior under test, and the golden shows it through the
+ * storage= argument rather than through the node's identity.
+ */
+/**
+ * The unlock key sequence a menu offers.
+ *
+ * Carried the harness's getClass() switch until IpxeBootMenu stopped going
+ * through it; the field values are that arm's, unchanged, because the golden
+ * file records the ascii code this emits.
+ */
+class KeySequence extends StubModel
+{
+    /**
+     * Instantiates the sequence.
+     *
+     * @param string $seq the configured sequence name
+     */
+    public function __construct($seq = '')
+    {
+        $seq = trim((string)$seq);
+        parent::__construct(
+            '' === $seq
+                ? []
+                : ['id' => 1, 'ascii' => '0x1b', 'name' => $seq]
+        );
+    }
+}
+/**
+ * A custom iPXE record, looked up by id.
+ *
+ * Same provenance as KeySequence above: this is the getClass() switch's arm
+ * as a class, so stub-buckets.php can alias it to FOG\Items\Ipxe.
+ */
+class Ipxe extends StubModel
+{
+    /**
+     * Instantiates the record.
+     *
+     * @param int $id the record id
+     */
+    public function __construct($id = 0)
+    {
+        parent::__construct(['id' => (int)$id]);
+    }
+}
+class StorageGroup extends StubModel
+{
+    /**
+     * Takes the fields, or a group id as the real model does.
+     *
+     * @param mixed $data the field data, or the group id
+     */
+    public function __construct($data = [])
+    {
+        parent::__construct(is_scalar($data) ? ['id' => (int)$data] : $data);
+    }
+    /**
+     * The node ids each group finds eligible for a scope's node, as a
+     * scenario sets them: group id => [node ids]. A group with no entry
+     * finds none eligible.
+     *
+     * @var array
+     */
+    public static $eligible = [];
+    /**
+     * The scope's node, when this group finds it eligible. The rule itself
+     * (enabled and online) is tests/network-scope-storage-node.test.php's.
+     *
+     * @param int $nodeID the node id
+     *
+     * @return StorageNode|null
+     */
+    public function preferredNode(int $nodeID)
+    {
+        $ids = self::$eligible[(int)$this->get('id')] ?? [];
+        return in_array($nodeID, $ids, true) ? new StorageNode($nodeID) : null;
+    }
+    /**
+     * The node a deploy reads from.
+     *
+     * @return StorageNode
+     */
+    public function getOptimalStorageNode($imageID = null)
+    {
+        self::$picked[] = 'optimal:' . (null === $imageID ? 'none' : $imageID)
+            . '@group' . (int)$this->get('id');
+        return new StorageNode(1);
+    }
+    /**
+     * The node a capture writes to.
+     *
+     * @return StorageNode
+     */
+    public function getMasterStorageNode()
+    {
+        self::$picked[] = 'master@group' . (int)$this->get('id');
+        return new StorageNode(1);
+    }
+    /**
+     * Each pick, in order: 'optimal:<image id or none>@group<id>' or
+     * 'master@group<id>'. A scenario reads it to see which getter ran.
+     *
+     * @var array
+     */
+    public static $picked = [];
+    /**
+     * The node id getOverflowNode() answers with; null keeps the node.
+     *
+     * @var int|null
+     */
+    public static $overflowTo = null;
+    /**
+     * The node ids getOverflowNode() was asked about, in order.
+     *
+     * @var array
+     */
+    public static $overflowAsked = [];
+    /**
+     * The image id the last getOverflowNode() call was given (#2429).
+     *
+     * @var int|null
+     */
+    public static $overflowImage = null;
+    /**
+     * The node's literal per IP family (#2152), as a scenario sets it:
+     * family => literal. A family with no entry has no address (''). Read
+     * by the FOGBase::nodeAddressForFamily() fixture below.
+     *
+     * @var array
+     */
+    public static $familyAddresses = [];
+    /**
+     * The node to move an over-capacity deploy to.
+     *
+     * @param StorageNode $StorageNode the node the host would use
+     * @param int         $hostID      the host asking
+     *
+     * @return StorageNode|null
+     */
+    public function getOverflowNode($StorageNode, $hostID, $imageID = null)
+    {
+        self::$overflowAsked[] = $StorageNode->get('id');
+        self::$overflowImage = $imageID;
+        return self::$overflowTo ? new StorageNode(self::$overflowTo) : null;
+    }
+}
+
+/**
+ * The database handle the REAL FOG\Util\DeployPolicy reads (#2429).
+ *
+ * The harness runs the real policy: its mode comes from the stub
+ * FOGBase::getSetting(), and its one data source, the verification query of
+ * DeployPolicy::nodeStates(), is answered here. A node in `$verified` has a
+ * row verified at the image's current generation (3); any other node has no
+ * row. Each query's node ids are recorded, so a test sees which nodes the
+ * policy was asked about, and that Off asks about none.
+ */
+class VerifyDb extends \VerifiedSetDb
+{
+    /**
+     * The firmwareDecision rows a scenario sets (#2457, phase 3): fdGuid,
+     * fdVersion and fdState. FirmwareApproval::decisionRows() reads them.
+     *
+     * @var array
+     */
+    public static $firmwareRows = [];
+    /**
+     * The rows of the last firmwareDecision query, or null.
+     *
+     * @var array|null
+     */
+    private $_firmware = null;
+    /**
+     * Answers a firmwareDecision query itself; any other goes to the policy.
+     *
+     * @param string $sql   The statement.
+     * @param array  $flags Unused.
+     * @param array  $binds The bound values.
+     *
+     * @return static
+     */
+    public function query($sql, $flags = [], $binds = [])
+    {
+        if (false !== strpos((string)$sql, '`firmwareDecision`')) {
+            $this->_firmware = self::$firmwareRows;
+            return $this;
+        }
+        $this->_firmware = null;
+        return parent::query($sql, $flags, $binds);
+    }
+    /**
+     * The rows of the last query.
+     *
+     * @return array
+     */
+    public function get()
+    {
+        return null !== $this->_firmware ? $this->_firmware : parent::get();
+    }
+}
+/**
+ * Multicast session stub.
+ */
+class MulticastSession extends StubModel
+{
+    /**
+     * Instantiates the session from its fields, or from the msID of a fixture
+     * association row.
+     *
+     * @param mixed $data the field data, or the session id
+     */
+    public function __construct($data = [])
+    {
+        if (is_scalar($data)) {
+            foreach ((array)(Route::$rows['multicastsessionassociation'] ?? []) as $assoc) {
+                if (($assoc->msID ?? null) == $data) {
+                    $data = [
+                        'id' => $assoc->msID,
+                        'image' => $assoc->image ?? '',
+                        'port' => $assoc->port ?? '',
+                        'maxwait' => $assoc->maxwait ?? '',
+                        'family' => $assoc->family ?? 0,
+                        'name' => $assoc->name ?? '',
+                        'imageRow' => (array)($assoc->imageRow ?? []),
+                    ];
+                    break;
+                }
+            }
+        }
+        parent::__construct($data);
+    }
+    /**
+     * A session the scenario lists can be joined (#2641).
+     *
+     * @return bool
+     */
+    public function isJoinable()
+    {
+        return true;
+    }
+    /**
+     * The minutes FOS waits for a sender.
+     *
+     * @return int
+     */
+    public function maxwaitMinutes()
+    {
+        return (int)$this->get('maxwait');
+    }
+    /**
+     * The image the session streams, from the scenario's image fields.
+     *
+     * @return Image
+     */
+    public function getImage()
+    {
+        return (new StubTask(['image' => $this->data['imageRow'] ?? []]))
+            ->getImage();
+    }
+}
+
+/**
+ * Multicast session association stub, looked up by id from the fixture rows.
+ */
+class MulticastSessionAssociation extends StubModel
+{
+    /**
+     * Looks the association up by id.
+     *
+     * @param int $id the association id
+     */
+    public function __construct($id = 0)
+    {
+        $found = [];
+        foreach ((array)(Route::$rows['multicastsessionassociation'] ?? []) as $assoc) {
+            if (($assoc->id ?? null) == $id) {
+                $found = (array)$assoc;
+                break;
+            }
+        }
+        parent::__construct($found);
+    }
+    /**
+     * Returns the session this association points at.
+     *
+     * @return MulticastSession
+     */
+    public function getMulticastSession()
+    {
+        return new MulticastSession(
+            [
+                'id' => $this->get('msID'),
+                'image' => $this->get('image'),
+                'port' => $this->get('port'),
+                'maxwait' => $this->get('maxwait'),
+                'family' => $this->get('family') ?: 0,
+            ]
+        );
+    }
+}
+
+/**
+ * NodeAddress stub: createImagePackage() callers read only the family
+ * constant (#2640). The real class is a FOGController.
+ */
+class NodeAddress
+{
+    const FAMILY_AUTO = 0;
+}
+
+/**
+ * Host stub, with the nested objects IpxeBootMenu reaches through.
+ */
+class StubHost extends StubModel
+{
+    /**
+     * The host's task, built once. The real Host loads its task once and
+     * hands back the same object, so a write the boot menu makes to it is
+     * still there when a test reads it.
+     *
+     * @var StubTask|null
+     */
+    private $_task = null;
+    /**
+     * Whether the task has been read once (see `taskAfterFirstRead`).
+     *
+     * @var bool
+     */
+    private $_taskRead = false;
+    /**
+     * The manager whose update() records a write (#2645).
+     *
+     * @return HostManager
+     */
+    public function getManager()
+    {
+        return new HostManager();
+    }
+    /**
+     * Reads a field, materialising the nested objects IpxeBootMenu expects.
+     *
+     * @param string $key the field to read
+     *
+     * @return mixed
+     */
+    public function get($key = '')
+    {
+        switch ($key) {
+            case 'mac':
+                return new StubMac(
+                    [
+                        'id' => 1,
+                        'mac' => $this->data['mac'] ?? '00:11:22:33:44:55',
+                        'ignored' => $this->data['imageignored'] ?? false,
+                    ]
+                );
+            case 'task':
+                // `taskAfterFirstRead`: the first read (the constructor's
+                // "does this host have a task" test) sees none, later reads see
+                // the task, so a handler that runs after it meets an active task.
+                // This assumes the constructor's read (IpxeBootMenu.php, the
+                // getTasking() test) is the first one on the login path. A new
+                // earlier read would use it up; the fwactive cases would then
+                // fail, not pass silently.
+                if (!empty($this->data['taskAfterFirstRead']) && !$this->_taskRead) {
+                    $this->_taskRead = true;
+                    return new StubTask([]);
+                }
+                if (null === $this->_task) {
+                    $this->_task = new StubTask((array)($this->data['task'] ?? []));
+                }
+                return $this->_task;
+            case 'inventory':
+                return new StubModel(
+                    ['id' => 1, 'sysuuid' => $this->data['sysuuid'] ?? '']
+                );
+            case 'imageID':
+                // The host's own image column: a scenario's own value, else
+                // the id of its fixture image (#2641).
+                return $this->data['imageID']
+                    ?? ((array)($this->data['image'] ?? []))['id'] ?? '';
+        }
+        return parent::get($key);
+    }
+    /**
+     * Each createImagePackage() call, as [task type id, task name, username].
+     * A scenario prints it with `printTasks` (#2457, phase 5).
+     *
+     * @var array
+     */
+    public static $packages = [];
+    /**
+     * Every argument of each createImagePackage() call, in order (#2640).
+     * A scenario prints it with `printPackageArgs`.
+     *
+     * @var array
+     */
+    public static $packageArgs = [];
+    /**
+     * Records a task the menu asks for. The real method writes the task row
+     * and is covered by its own tests; here the call is the evidence.
+     *
+     * @param mixed  $TaskType the task type row
+     * @param string $taskName the task name
+     * @param bool   $shutdown shutdown after the task
+     * @param bool   $debug    debug mode
+     * @param mixed  $snapins  the snapin choice
+     * @param bool   $isGroup  whether a group makes the task
+     * @param string $username the account that started it
+     *
+     * @return string
+     */
+    public function createImagePackage(
+        $TaskType,
+        $taskName = '',
+        $shutdown = false,
+        $debug = false,
+        $snapins = false,
+        $isGroup = false,
+        $username = ''
+    ) {
+        self::$packages[] = [(int)$TaskType->id, $taskName, $username];
+        // Positional, as the caller passed them: slot 19 is index 18.
+        self::$packageArgs[] = func_get_args();
+        return '';
+    }
+    /**
+     * Returns the assigned image.
+     *
+     * An Image, not a bare record: the boot menu asks it for its type (#2640).
+     *
+     * @return Image
+     */
+    public function getImage()
+    {
+        return new Image((array)($this->data['image'] ?? []));
+    }
+    /**
+     * Every MAC on the host.
+     *
+     * Read on the tasking path only, where it becomes the mac= kernel
+     * argument. Defaults to the host's primary so a scenario that does not
+     * care about multi-NIC still renders.
+     *
+     * @return array
+     */
+    public function getMyMacs()
+    {
+        return (array)($this->data['macs']
+            ?? [$this->data['mac'] ?? '00:11:22:33:44:55']);
+    }
+}
+
+/**
+ * Hook manager stub.
+ *
+ * Records every event, and can act as a plugin: `mutate` maps an event name
+ * to argument overrides, applied on fire. Because BOOT_ITEM_NEW_SETTINGS is
+ * built with reference elements (['initrd' => &$initrd]), writing to the
+ * argument array here writes through to the caller's variable -- which is
+ * exactly the mechanism a real plugin uses, and the only way to test whether
+ * a plugin's value actually survives.
+ */
+class StubHookManager
+{
+    /**
+     * Events seen, in order.
+     *
+     * @var array
+     */
+    public $fired = [];
+    /**
+     * Event name => [argument => replacement value].
+     *
+     * @var array
+     */
+    public $mutate = [];
+    /**
+     * Names of events whose override applies the first time only, as a
+     * plugin that sets a node in the first BOOT_TASK_NEW_SETTINGS and does
+     * nothing in the second.
+     *
+     * @var array
+     */
+    public $firstOnly = [];
+    /**
+     * Instantiates the manager.
+     *
+     * @param array $mutate    the plugin-like overrides to apply
+     * @param array $firstOnly event names whose override applies once
+     */
+    public function __construct(array $mutate = [], array $firstOnly = [])
+    {
+        $this->mutate = $mutate;
+        $this->firstOnly = $firstOnly;
+    }
+    /**
+     * Records an event, then applies any configured overrides.
+     *
+     * @param string $event     the event name
+     * @param array  $arguments the event arguments
+     *
+     * @return void
+     */
+    public function processEvent($event, $arguments = [])
+    {
+        $scalars = [];
+        foreach ((array)$arguments as $key => $value) {
+            if (null === $value || is_scalar($value)) {
+                $scalars[$key] = $value;
+            }
+        }
+        $this->fired[] = [
+            'event' => $event,
+            'args' => array_keys((array)$arguments),
+            'scalars' => $scalars,
+        ];
+        $seenBefore = 0;
+        foreach ($this->fired as $one) {
+            $seenBefore += $one['event'] === $event ? 1 : 0;
+        }
+        // The current entry is already in $this->fired, so it counts as one:
+        // more than one means this event fired before.
+        if (in_array($event, $this->firstOnly, true) && $seenBefore > 1) {
+            return;
+        }
+        foreach ((array)($this->mutate[$event] ?? []) as $key => $value) {
+            // A scenario is JSON, which cannot carry an object. A node is
+            // written as {"storagenode": <id>} and built here, so a test
+            // can stand in for a plugin that pins a node (the location
+            // plugin's fixed node).
+            if (is_array($value) && isset($value['storagenode'])) {
+                $value = new StorageNode($value['storagenode']);
+            }
+            if (array_key_exists($key, $arguments)) {
+                $arguments[$key] = $value;
+            }
+        }
+    }
+    /**
+     * Registration is a no-op here.
+     *
+     * @param string $event    the event name
+     * @param mixed  $callback the callback
+     *
+     * @return void
+     */
+    public function register($event, $callback)
+    {
+    }
+}
+
+/**
+ * The stub Route facade.
+ */
+class Route
+{
+    /**
+     * Fixture rows, keyed by the lowercase class name Route is asked for.
+     *
+     * @var array
+     */
+    public static $rows = [];
+    /**
+     * Filters fixture rows the way Route would for the equality-on-a-field
+     * cases IpxeBootMenu uses. An array filter value means "field IN (...)".
+     *
+     * @param string $class     the class to query
+     * @param mixed  $findWhere the filter
+     * @param string $whereOp   unused; signature parity
+     * @param string $orderBy   field to sort by
+     *
+     * @throws \Exception on a class with no fixture
+     * @return array
+     */
+    public static function getList(
+        $class,
+        $findWhere = [],
+        $whereOp = 'AND',
+        $orderBy = ''
+    ) {
+        $class = strtolower($class);
+        if (!array_key_exists($class, self::$rows)) {
+            throw new \Exception("harness: no fixture rows for '$class'");
+        }
+        $rows = self::$rows[$class];
+        foreach ((array)$findWhere as $field => $want) {
+            $rows = array_values(
+                array_filter(
+                    $rows,
+                    function ($row) use ($field, $want) {
+                        $have = $row->{$field} ?? null;
+                        if (is_array($want)) {
+                            return in_array($have, $want);
+                        }
+                        return $have == $want;
+                    }
+                )
+            );
+        }
+        if ($orderBy) {
+            usort(
+                $rows,
+                function ($a, $b) use ($orderBy) {
+                    return ($a->{$orderBy} ?? null) <=> ($b->{$orderBy} ?? null);
+                }
+            );
+        }
+        return $rows;
+    }
+    /**
+     * Returns the ids of the matching rows.
+     *
+     * @param string $class     the class to query
+     * @param mixed  $findWhere the filter
+     * @param string $getField  the column to return
+     *
+     * @return array
+     */
+    public static function getIds($class, $findWhere = [], $getField = 'id')
+    {
+        return array_map(
+            function ($row) use ($getField) {
+                return $row->{$getField} ?? null;
+            },
+            self::getList($class, $findWhere ?: [])
+        );
+    }
+    /**
+     * Returns one row by id.
+     *
+     * @param string $class the class to query
+     * @param int    $id    the row id
+     *
+     * @return RouteItem|null
+     */
+    public static function getItem($class, $id)
+    {
+        $rows = self::getList($class, ['id' => $id]);
+        return $rows ? $rows[0] : null;
+    }
+    /**
+     * Field names IpxeBootMenu must not echo into an iPXE script. Kept small and
+     * real: generateIpxeItems() uses it to decide what to omit.
+     *
+     * @return array
+     */
+    public static function sensitiveFieldMap()
+    {
+        /*
+         * Three tiers, each keyed by class name with a list of that class'
+         * field names -- generateIpxeItems() walks it two levels deep
+         * (foreach tier, foreach class => $fields) and array_merges the
+         * innermost lists, so a flatter stub fatals on array_merge().
+         * Mirrors Route::$sensitiveFields / $sensitiveAlwaysFields /
+         * Redaction::$patternExempt.
+         */
+        return [
+            'fields' => [
+                'host' => [
+                    'ADPass',
+                    'ADPassLegacy',
+                    'productKey',
+                    'pub_key',
+                    'sec_tok',
+                    'prev_sec_tok',
+                    'sec_time',
+                    'token',
+                ],
+            ],
+            'always' => [
+                'storagenode' => ['pass'],
+            ],
+            'exempt' => [],
+        ];
+    }
+}
+
+/**
+ * The stub FOGBase. IpxeBootMenu's entire view of the system is these members
+ * plus Route.
+ */
+class FOGBase
+{
+    /**
+     * The database handle, for the real DeployPolicy (#2429): a VerifyDb.
+     *
+     * @var VerifyDb|null
+     */
+    public static $DB;
+    /**
+     * The host being booted.
+     *
+     * @var StubHost
+     */
+    public static $Host;
+    /**
+     * The hook manager.
+     *
+     * @var StubHookManager
+     */
+    public static $HookManager;
+    /**
+     * The HTTP protocol string.
+     *
+     * @var string
+     */
+    public static $httpproto = 'http';
+    /**
+     * Settings, keyed by name, as globalSettings would hold them.
+     *
+     * @var array
+     */
+    public static $settings = [];
+    /**
+     * The MAC addresses the request identified itself with.
+     *
+     * Populated by the real getHostItem() from the mac0/macboot/mac1..mac7
+     * fields the iPXE menu posts. A scenario sets it directly, because
+     * filter_input() reads the SAPI's own request and has nothing to read
+     * under the CLI -- which is also why the boot menu must not go back to
+     * the request for this itself.
+     *
+     * @var array
+     */
+    public static $requestMacs = [];
+    /**
+     * The address the request came from, as FOGBase reads it from
+     * REMOTE_ADDR. A scenario sets it; unset, it is null, like a CLI run.
+     *
+     * @var string|null
+     */
+    public static $remoteaddr = null;
+    /**
+     * Base constructor; nothing to bootstrap.
+     */
+    public function __construct()
+    {
+    }
+    /**
+     * Reads a request parameter, POST first then GET. Mirrors the real
+     * FOGBase::requestParam(), so a scenario drives it through $_POST and
+     * $_GET. The real superglobals were already trimmed at boot by
+     * Initiator::sanitizeItems(), which the harness never runs, so a string
+     * is trimmed here to match; that is what makes a credential read through
+     * this helper (instead of rawRequestParam()) visible to a test.
+     *
+     * @param string $key     the parameter name
+     * @param mixed  $default returned when neither source has the key
+     *
+     * @return mixed
+     */
+    public static function requestParam(string $key, $default = null)
+    {
+        foreach ([$_POST, $_GET] as $source) {
+            if (isset($source[$key])) {
+                return is_string($source[$key])
+                    ? trim($source[$key])
+                    : $source[$key];
+            }
+        }
+
+        return $default;
+    }
+    /**
+     * Mirrors the real FOGBase::rawRequestParam(). The real one reads
+     * filter_input(), which returns null under the CLI SAPI, so this mirror
+     * falls back to the raw (unsanitized) $_POST then $_GET a scenario sets.
+     * An array value is present but unusable, as filter_input() makes it
+     * (false): it returns the default and does not fall through to GET.
+     *
+     * @param string $key     the parameter name
+     * @param mixed  $default returned when absent, or present as an array
+     *
+     * @return mixed
+     */
+    public static function rawRequestParam(string $key, $default = null)
+    {
+        foreach ([$_POST, $_GET] as $source) {
+            if (isset($source[$key])) {
+                return is_string($source[$key]) ? $source[$key] : $default;
+            }
+        }
+
+        return $default;
+    }
+    /**
+     * Mirrors the real FOGBase::hasRequestParam().
+     *
+     * @param string $key the parameter name
+     *
+     * @return bool
+     */
+    public static function hasRequestParam(string $key): bool
+    {
+        return isset($_POST[$key]) || isset($_GET[$key]);
+    }
+    /**
+     * Reads one setting, or several in the order asked for.
+     *
+     * @param string|array $key the setting name(s)
+     *
+     * @throws \Exception on a key with no fixture
+     * @return mixed
+     */
+    public static function getSetting($key)
+    {
+        $keys = (array)$key;
+        $out = [];
+        foreach ($keys as $k) {
+            if (!array_key_exists($k, self::$settings)) {
+                throw new \Exception(
+                    "harness: no fixture for setting '$k'; add it, because a "
+                    . "missing row would otherwise render as null and bake a "
+                    . "wrong golden file"
+                );
+            }
+            $out[] = self::$settings[$k];
+        }
+        return is_string($key) ? $out[0] : $out;
+    }
+    /**
+     * Brackets an IPv6 literal for use as the host of a URL or NFS target.
+     *
+     * Same body as the real FOGBase::urlHost(). tests/url-host.test.php
+     * compares this body with the real one (whitespace aside) and fails if
+     * they differ, so the two cannot drift unseen.
+     *
+     * @param mixed $host the host
+     *
+     * @return string
+     */
+    public static function urlHost($host)
+    {
+        $host = trim((string) $host);
+        if (false !== filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+            return "[$host]";
+        }
+        return $host;
+    }
+    /**
+     * Whether a value is an IPv6 literal. Same as the real FOGBase::isIPv6().
+     *
+     * @param mixed $ip the value
+     *
+     * @return bool
+     */
+    protected static function isIPv6($ip)
+    {
+        return false !== filter_var(
+            trim((string) $ip),
+            FILTER_VALIDATE_IP,
+            FILTER_FLAG_IPV6
+        );
+    }
+    /**
+     * The canonical form of an IPv6 literal. Same as the real
+     * FOGBase::canonicalIP().
+     *
+     * @param mixed $host the address as stored
+     *
+     * @return string
+     */
+    public static function canonicalIP($host)
+    {
+        $host = trim((string) $host);
+        $bare = $host;
+        if (strlen($bare) > 1 && '[' === $bare[0] && ']' === substr($bare, -1)) {
+            $bare = substr($bare, 1, -1);
+        }
+        if (self::isIPv6($bare)) {
+            return inet_ntop(inet_pton($bare));
+        }
+        return $host;
+    }
+    /**
+     * The rendezvous address usable with this node. Same as the real
+     * FOGBase::mcastRdvForNode().
+     *
+     * @param string $rdv    the FOG_MULTICAST_RENDEZVOUS setting
+     * @param string $nodeIP the storage node address
+     *
+     * @return string
+     */
+    public static function mcastRdvForNode($rdv, $nodeIP)
+    {
+        $rdv = (string)$rdv;
+        if ('' === $rdv || !filter_var($rdv, FILTER_VALIDATE_IP)) {
+            return $rdv;
+        }
+        $nodeIsV6 = self::isIPv6(self::canonicalIP($nodeIP));
+
+        return self::isIPv6($rdv) === $nodeIsV6 ? $rdv : '';
+    }
+    /**
+     * A fixture, not the real FOGBase::sessionNodeAddress():
+     * tests/node-address-family.test.php covers the real lookup. Auto
+     * returns the primary unchanged, as the real one does; 4 or 6 answer
+     * from StorageGroup::$familyAddresses, and throw the real message when
+     * there is no entry.
+     *
+     * @param int    $nodeID  the storage node id
+     * @param string $primary the node's primary address
+     * @param mixed  $family  the session's msFamily
+     *
+     * @return string
+     */
+    public static function sessionNodeAddress($nodeID, $primary, $family)
+    {
+        if (4 !== (int)$family && 6 !== (int)$family) {
+            return (string)$primary;
+        }
+        $address = (string)(StorageGroup::$familyAddresses[(int)$family] ?? '');
+        if ('' === $address) {
+            throw new \Exception(
+                sprintf(
+                    'The storage node has no IPv%d address for this multicast session',
+                    (int)$family
+                )
+            );
+        }
+        return $address;
+    }
+    /**
+     * The chkdsk value FOS reads. Same as the real FOGBase::chkdskFlag().
+     *
+     * @param mixed $disabled the FOG_DISABLE_CHKDSK setting
+     *
+     * @return int
+     */
+    public static function chkdskFlag($disabled)
+    {
+        return $disabled == 1 ? 0 : 1;
+    }
+    /**
+     * Factory for the classes IpxeBootMenu asks for by name.
+     *
+     * @param string $class the class name
+     *
+     * @throws \Exception on an unsupported class
+     * @return mixed
+     */
+    public static function getClass($class)
+    {
+        $args = func_get_args();
+        array_shift($args);
+        switch ($class) {
+            case 'KeySequence':
+                $seq = trim((string)($args[0] ?? ''));
+                if ('' === $seq) {
+                    return new StubModel([]);
+                }
+                return new StubModel(
+                    ['id' => 1, 'ascii' => '0x1b', 'name' => $seq]
+                );
+            case 'Ipxe':
+                return new StubModel(['id' => (int)($args[0] ?? 0)]);
+            case 'StorageNode':
+                return new StorageNode((int)($args[0] ?? 0));
+            case 'Image':
+                return new StubModel((array)($args[0] ?? []));
+        }
+        throw new \Exception("harness: unsupported getClass('$class')");
+    }
+    /**
+     * Copied verbatim from FOGBase: its numeric-vs-string key handling
+     * decides the order menu lines land in.
+     *
+     * @param array $array1 the base array
+     *
+     * @return array
+     */
+    public static function fastmerge($array1)
+    {
+        $others = func_get_args();
+        array_shift($others);
+        foreach ((array)$others as &$other) {
+            foreach ((array)$other as $key => &$oth) {
+                if (is_numeric($key)) {
+                    $array1[] = $oth;
+                    continue;
+                } elseif (isset($array1[$key])) {
+                    $array1[$key] = $oth;
+                    continue;
+                }
+                unset($oth);
+            }
+            $array1 += $other;
+            unset($other);
+        }
+
+        return $array1;
+    }
+    /**
+     * Copied verbatim from FOGBase.
+     *
+     * @param string $key       the key to insert after
+     * @param array  $array     the array to work with
+     * @param string $new_key   the key to add
+     * @param mixed  $new_value the value to add
+     *
+     * @throws \Exception
+     * @return void
+     */
+    protected static function arrayInsertAfter(
+        $key,
+        array &$array,
+        $new_key,
+        $new_value
+    ) {
+        if (!is_string($key) && !is_numeric($key)) {
+            throw new \Exception('Key must be a string or index');
+        }
+        $new = [];
+        foreach ($array as $k => &$value) {
+            $new[$k] = $value;
+            if ($k === $key) {
+                $new[$new_key] = $new_value;
+            }
+            unset($k, $value);
+        }
+        $array = $new;
+    }
+    /**
+     * Copied verbatim from FOGBase.
+     *
+     * @param mixed $ids the collection to reduce
+     *
+     * @return mixed
+     */
+    public static function minId($ids)
+    {
+        $ids = (array)$ids;
+        return empty($ids) ? 0 : min($ids);
+    }
+    /**
+     * Copied verbatim from FOGBase.
+     *
+     * @param mixed $ids the collection to reduce
+     *
+     * @return mixed
+     */
+    public static function maxId($ids)
+    {
+        $ids = (array)$ids;
+        return empty($ids) ? 0 : max($ids);
+    }
+    /**
+     * Deterministic stand-in: never performs DNS.
+     *
+     * @param string $host the host to resolve
+     *
+     * @return string
+     */
+    public static function resolveHostname($host)
+    {
+        return trim((string)$host);
+    }
+    /**
+     * The account authenticateOnly() signs in. Null refuses every login,
+     * which is what the rendering scenarios have always had; a scenario that
+     * posts qihost or sessionJoin sets it, so the constructor reaches
+     * verifyCreds()'s dispatch (forum 18086).
+     *
+     * @var StubLogin|null
+     */
+    public static $login = null;
+    /**
+     * The [user, pass] the last authenticateOnly() call received.
+     *
+     * @var array|null
+     */
+    public static $authArgs = null;
+    /**
+     * Signs in the scenario's account, or refuses.
+     *
+     * @param string $user the username
+     * @param string $pass the password
+     *
+     * @return StubLogin|bool
+     */
+    public static function authenticateOnly($user, $pass)
+    {
+        self::$authArgs = [$user, $pass];
+        return self::$login ?: false;
+    }
+    /**
+     * Task states; only reached on the tasking path.
+     *
+     * @return array
+     */
+    public static function getQueuedStates()
+    {
+        return [1, 2, 3];
+    }
+    /**
+     * Progress state; only reached on the tasking path.
+     *
+     * @return int
+     */
+    public static function getProgressState()
+    {
+        return 3;
+    }
+    /**
+     * Splits a MAC list the way FOGBase does.
+     *
+     * @param string $macs the list to split
+     *
+     * @return array
+     */
+    public static function parseMacList($macs)
+    {
+        return array_values(array_filter(explode('|', (string)$macs)));
+    }
+    /**
+     * Product-key helpers; only reached on the key-registration path.
+     *
+     * @param string $key the key to format
+     *
+     * @return string
+     */
+    public static function productKeyFormat($key)
+    {
+        return (string)$key;
+    }
+    /**
+     * Product-key validity; only reached on the key-registration path.
+     *
+     * @param string $key the key to check
+     *
+     * @return bool
+     */
+    public static function productKeyIsValid($key)
+    {
+        // The real rule (FOGBase::productKeyIsValid()), so a key of " " is
+        // refused here as it is in production.
+        return (bool)preg_match(
+            '/^[BCDFGHJKMNPQRTVWXY2346789]{25}$/',
+            preg_replace('/[^A-Z0-9]/', '', strtoupper((string)$key))
+        );
+    }
+    /**
+     * A fixed clock, so a recorded write renders the same bytes every run.
+     *
+     * Reached on the Secure Boot enrollment path, which stamps the date.
+     *
+     * @return \DateTime
+     */
+    public static function niceDate()
+    {
+        return new \DateTime('2026-01-01 00:00:00');
+    }
+}
+
+/**
+ * Boot token stub. The real BootToken::issue() writes a task row; this keeps
+ * what it was handed so a scenario can print it, and returns a fixed token so
+ * the emitted fogtoken= argument is stable in the golden.
+ */
+class BootToken
+{
+    /**
+     * The fixed raw token every issue() returns.
+     */
+    const FIXED = 'fixedtoken0123456789abcdef0123456789abcdef0123456789abcdef01';
+    /**
+     * The calls received, in order.
+     *
+     * @var array
+     */
+    public static $recorded = [];
+    /**
+     * The boot IP of each call, in order (#2607).
+     *
+     * @var array
+     */
+    public static $bootIps = [];
+    /**
+     * Records one issue.
+     *
+     * @param mixed  $TaskType    the task type
+     * @param mixed  $Image       the image
+     * @param mixed  $StorageNode the node the menu picked
+     * @param string $mac         the machine's MAC
+     * @param string $createdBy   the menu user's login
+     * @param mixed  $mc          the multicast session, if any
+     *
+     * @return string
+     */
+    public static function issue(
+        $TaskType,
+        $Image,
+        $StorageNode,
+        $mac,
+        $createdBy,
+        $mc = null,
+        $bootIp = ''
+    ) {
+        self::$recorded[] = [
+            'taskType' => $TaskType->get('name'),
+            'image' => $Image->get('name'),
+            'mac' => $mac,
+            'createdBy' => $createdBy,
+        ];
+        // The IP that owns the task's FOS secrets (#2607). Kept apart from
+        // $recorded, which a golden prints: only a scenario that asks sees it.
+        self::$bootIps[] = $bootIp;
+        return self::FIXED;
+    }
+}
+
+/**
+ * TaskBootArm stub (#2607). The real arm() runs one atomic UPDATE; this keeps
+ * what the boot menu and hostinfo.php asked it to arm, so a scenario can print
+ * the task, the IP, the new-boot flag and the host. The real arm() has its own
+ * tests (tests/task-boot-arm.test.php).
+ */
+class TaskBootArm
+{
+    /**
+     * The calls received, in order.
+     *
+     * @var array
+     */
+    public static $calls = [];
+    /**
+     * Records one arm.
+     *
+     * @param int    $taskId  the task
+     * @param string $ip      the requester
+     * @param bool   $newBoot whether the request is a new boot
+     * @param string $who     the host name or MAC
+     *
+     * @return string
+     */
+    public static function arm(
+        int $taskId,
+        string $ip,
+        bool $newBoot,
+        string $who = ''
+    ): string {
+        self::$calls[] = [
+            'task' => $taskId,
+            'ip' => $ip,
+            'newBoot' => $newBoot,
+            'who' => $who,
+        ];
+        return 'owned';
+    }
+}
+
+/**
+ * The signed-in menu account: valid, and allowed everything, so a scenario
+ * tests the registration gate and not the permission checks beside it.
+ */
+class StubLogin
+{
+    /**
+     * Whether the account is valid. True unless a scenario says the password
+     * was wrong (`badLogin`).
+     *
+     * @var bool
+     */
+    public static $valid = true;
+    /**
+     * A real account, unless the scenario sets a bad login.
+     *
+     * @return bool
+     */
+    public function isValid()
+    {
+        return self::$valid;
+    }
+    /**
+     * The account id.
+     *
+     * @param string $key the field
+     *
+     * @return int
+     */
+    public function get($key = '')
+    {
+        return 1;
+    }
+    /**
+     * The permissions the account lacks (#2645). Empty by default.
+     *
+     * @var array
+     */
+    public static $denyPerms = [];
+    /**
+     * Holds every permission, except the ones a scenario denies.
+     *
+     * @param string $perm the permission
+     *
+     * @return bool
+     */
+    public function can($perm)
+    {
+        return !in_array($perm, self::$denyPerms, true);
+    }
+}
+
+/**
+ * Authorization stub: every task type is allowed, except the ids a scenario
+ * lists in `denyTypes`.
+ */
+class Authorization
+{
+    /**
+     * The task type ids the account may not start.
+     *
+     * @var array
+     */
+    public static $denied = [];
+    /**
+     * The host ids outside the account's site scope (#2641). Empty by
+     * default: every host is in scope.
+     *
+     * @var array
+     */
+    public static $outOfScopeHosts = [];
+    /**
+     * The image ids outside the account's scope (#2641), as a plugin would
+     * report them: core SiteScope has no image node.
+     *
+     * @var array
+     */
+    public static $outOfScopeImages = [];
+    /**
+     * In scope unless the scenario lists the object. Like the real method, an
+     * id below 1 (a host with no record) is always in scope.
+     *
+     * @param string $node   the node
+     * @param int    $id     the object id
+     * @param int    $userID the account id
+     *
+     * @return bool
+     */
+    public static function objectInScope($node, $id, $userID = null)
+    {
+        $id = (int)$id;
+        if ($id < 1) {
+            // The real answer is true. A scenario can flip it
+            // (`zeroIdOutOfScope`) to prove the menu never asks for a host
+            // with no record.
+            return !self::$zeroIdOutOfScope;
+        }
+        if ('image' === $node) {
+            return !in_array($id, self::$outOfScopeImages, true);
+        }
+        return !('host' === $node
+            && in_array($id, self::$outOfScopeHosts, true));
+    }
+    /**
+     * When true, the stub answers false for an id below 1, which the real
+     * method never does. Off by default.
+     *
+     * @var bool
+     */
+    public static $zeroIdOutOfScope = false;
+    /**
+     * Allowed unless the scenario denies the type.
+     *
+     * @param int $typeID the ttID
+     * @param int $userID the account id
+     *
+     * @return bool
+     */
+    public static function canTaskType($typeID, $userID)
+    {
+        return !in_array((int)$typeID, self::$denied, true);
+    }
+    /**
+     * The names the refusal screen prints.
+     *
+     * @return array
+     */
+    public static function taskTypeNames()
+    {
+        return [29 => 'Firmware Inventory', 30 => 'Firmware Update'];
+    }
+}
+
+/**
+ * The menu item passwords (#2254), with no database: the items a scenario
+ * protects, the plaintext each one takes, and a record of what the menu asked
+ * of it. The real class keeps a hash and counts failures in a table; its own
+ * test (tests/ipxe-menu-password.test.php, its store half) covers that. The result names and
+ * the checks of verifyPath() are the same here, so the menu is tested against
+ * the same answers.
+ */
+class PxeMenuPassword
+{
+    const OK = 'ok';
+    const WRONG = 'wrong';
+    const LOCKED = 'locked';
+    const BLANK = 'empty';
+    /**
+     * @var int[] the protected item ids
+     */
+    public static $protected = [];
+    /**
+     * @var array item id => the password that opens it
+     */
+    public static $passwords = [];
+    /**
+     * @var bool whether every key is locked
+     */
+    public static $locked = false;
+    /**
+     * @var bool whether the read of the protected ids fails, which the real
+     *           class answers with null
+     */
+    public static $readFails = false;
+    /**
+     * @var array each verifyPath() call: the ids it was asked about, and the
+     *            passwords it was handed
+     */
+    public static $verifyCalls = [];
+    /**
+     * @var int the failures counted: one for each wrong request
+     */
+    public static $failures = 0;
+    /**
+     * @var array each audit row: type, item id, text, extra fields
+     */
+    public static $audits = [];
+    /**
+     * The protected item ids, or null when the read failed.
+     *
+     * @return int[]|null
+     */
+    public static function protectedIds()
+    {
+        if (self::$readFails) {
+            return null;
+        }
+        return self::$protected;
+    }
+    /**
+     * Locked first, then blank, then one failure for any mismatch.
+     *
+     * @param array  $menuIDs   the protected ids on the path
+     * @param array  $passwords id => the posted password
+     * @param string $ip        the client address
+     * @param string $mac       the posted MAC
+     * @param string $now       unused
+     *
+     * @return array
+     */
+    public static function verifyPath(
+        array $menuIDs,
+        array $passwords,
+        $ip,
+        $mac,
+        $now = null
+    ) {
+        self::$verifyCalls[] = [$menuIDs, $passwords];
+        if (self::$locked) {
+            return ['result' => self::LOCKED, 'key' => 'menupw:all'];
+        }
+        foreach ($menuIDs as $id) {
+            if ('' === (string)($passwords[$id] ?? '')) {
+                return ['result' => self::BLANK, 'key' => ''];
+            }
+        }
+        foreach ($menuIDs as $id) {
+            if (!hash_equals(
+                (string)(self::$passwords[$id] ?? ''),
+                (string)$passwords[$id]
+            )) {
+                self::$failures++;
+                return ['result' => self::WRONG, 'key' => ''];
+            }
+        }
+        return ['result' => self::OK, 'key' => ''];
+    }
+    /**
+     * Records the audit row.
+     *
+     * @param string $type   the Audit type
+     * @param int    $menuID the item
+     * @param string $text   the row text
+     * @param array  $extra  further fields
+     *
+     * @return void
+     */
+    public static function audit($type, $menuID, $text, array $extra = [])
+    {
+        self::$audits[] = [$type, (int)$menuID, $text, $extra];
+    }
+}
+
+/**
+ * The boot PIN store (#2213), reduced to what the menu password gate of
+ * _pinResolve() reaches (#2254). resolve() counts its calls, which is how a
+ * test sees that the gate answered before any PIN was looked at, and it never
+ * matches: no test here is about the PIN itself.
+ */
+class BootPin
+{
+    const SCOPE_SESSION = 'session';
+    const SCOPE_IMAGE = 'image';
+    /**
+     * @var int how many times a PIN was looked up
+     */
+    public static $resolveCalls = 0;
+    /**
+     * Each imageInScope() call: [image id, user id as received].
+     *
+     * @var array
+     */
+    public static $imageCalls = [];
+    /**
+     * The image rule (#2641), as BootPin::imageInScope() has it. With a user, it asks
+     * Authorization::objectInScope('image', ...). With no user (null), the
+     * real method only checks that the image exists, so a plugin's scope is
+     * not asked. Core SiteScope has no image node: the scenario's
+     * `outOfScopeImages` plays the plugin.
+     *
+     * @param int      $imageID the image
+     * @param int|null $userID  the account
+     *
+     * @return bool
+     */
+    public static function imageInScope($imageID, $userID = null)
+    {
+        self::$imageCalls[] = [(int)$imageID, $userID];
+        if ((int)$imageID < 1) {
+            return false;
+        }
+        if (null === $userID) {
+            foreach ((array)(Route::$rows['image'] ?? []) as $row) {
+                if ((int)$row->id === (int)$imageID) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return Authorization::objectInScope('image', (int)$imageID, $userID);
+    }
+    /**
+     * A lookup that never matches.
+     *
+     * @param string $pin   the PIN
+     * @param string $scope the scope
+     * @param string $ip    the client address
+     * @param string $mac   the MAC
+     *
+     * @return array
+     */
+    public static function resolve($pin, $scope, $ip, $mac)
+    {
+        self::$resolveCalls++;
+        return ['result' => 'wrong', 'key' => ''];
+    }
+    /**
+     * Records nothing.
+     *
+     * @param string $type  the Audit type
+     * @param string $scope the scope
+     * @param int    $id    the target
+     * @param string $text  the row text
+     * @param array  $extra further fields
+     *
+     * @return void
+     */
+    public static function audit($type, $scope, $id, $text, array $extra = [])
+    {
+    }
+}
+
+/**
+ * Storage node, looked up by id from the fixture rows.
+ */
+class StorageNode extends StubModel
+{
+    /**
+     * Looks the node up by id.
+     *
+     * @param int $id the node id
+     */
+    public function __construct($id = 0)
+    {
+        $found = [];
+        foreach ((array)(Route::$rows['storagenode'] ?? []) as $node) {
+            if (($node->id ?? null) == $id) {
+                $found = (array)$node;
+                break;
+            }
+        }
+        parent::__construct($found);
+    }
+    /**
+     * The load of each node as a scenario sets it: node id => load. A node
+     * with no entry has no load.
+     *
+     * @var array
+     */
+    public static $loads = [];
+    /**
+     * This node's load of clients.
+     *
+     * @return float
+     */
+    public function getClientLoad()
+    {
+        return (float)(self::$loads[(int)$this->get('id')] ?? 0);
+    }
+    /**
+     * Returns the owning group.
+     *
+     * @return StubModel
+     */
+    public function getStorageGroup()
+    {
+        return new StubModel(['id' => 1, 'name' => 'default']);
+    }
+}
+
+/**
+ * PXE menu option, looked up by id from the fixture rows.
+ */
+class PXEMenuOptions extends StubModel
+{
+    /**
+     * The real model's cap on submenu levels (#2254); IpxeBootMenu reads it.
+     *
+     * @var int
+     */
+    const MAX_DEPTH = 32;
+    /**
+     * Looks the row up by id.
+     *
+     * @param int $id the row id
+     */
+    public function __construct($id = 0)
+    {
+        $found = [];
+        foreach ((array)(Route::$rows['pxemenuoptions'] ?? []) as $menu) {
+            if (($menu->id ?? null) == $id) {
+                $found = (array)$menu;
+                break;
+            }
+        }
+        parent::__construct($found);
+    }
+    /**
+     * The real model's rule for the countdown default (#2254), copied:
+     * tests/ipxe-submenu.test.php fails if the two bodies differ.
+     *
+     * @return bool
+     */
+    public function canBeDefault(): bool
+    {
+        return (int)$this->get('parent') < 1 && !(int)$this->get('submenu');
+    }
+}
+
+/**
+ * Network scope manager. No scope names a registration profile and no entry
+ * is limited to a network here, so IpxeBootMenu::_dropBoundProfileMenus() and
+ * _dropLimitedMenus() (#2313) keep every menu entry and run no query.
+ * tests/network-scope-regprofile.test.php and
+ * tests/network-menu-scopes.test.php drive the real one.
+ */
+class NetworkScopeManager
+{
+    /**
+     * The networks the menu entries are limited to.
+     *
+     * @return array
+     */
+    public function menuLimits()
+    {
+        return self::$limits;
+    }
+    /**
+     * The networks each limited menu entry is shown to, as a scenario gives
+     * them (`menuLimits`): menuID, network, prefix. Empty limits nothing.
+     *
+     * @var array
+     */
+    public static $limits = [];
+    /**
+     * The scopes that name a registration profile.
+     *
+     * @return array
+     */
+    public function bound()
+    {
+        return [];
+    }
+    /**
+     * The scopes a scenario gives: network, prefix, family, storageNodeIDs.
+     *
+     * @var array
+     */
+    public static $scopes = [];
+    /**
+     * The storage nodes a scenario gives: id => name, group, address.
+     *
+     * @var array
+     */
+    public static $nodes = [];
+    /**
+     * How many times storageNodes() was read. The boot menu reads it only to
+     * resolve hostnames, so 0 means no name reached the resolver.
+     *
+     * @var int
+     */
+    public static $nodeReads = 0;
+    /**
+     * Every scope.
+     *
+     * @return array
+     */
+    public function all()
+    {
+        return self::$scopes;
+    }
+    /**
+     * The storage nodes, with the address of each.
+     *
+     * @return array
+     */
+    public function storageNodes()
+    {
+        self::$nodeReads++;
+        return self::$nodes;
+    }
+}
+
+/**
+ * Host manager. Records each update() instead of writing.
+ *
+ * The render prints what it recorded after the script, so a scenario that
+ * writes the host record shows the write in the golden file.
+ */
+class HostManager
+{
+    /**
+     * Every update() call, in order.
+     *
+     * @var array
+     */
+    public static $updates = [];
+    /**
+     * Records an update.
+     *
+     * @param array  $findWhere the row filter
+     * @param string $whereOp   unused
+     * @param array  $set       the fields written
+     *
+     * @return bool
+     */
+    public function update($findWhere = [], $whereOp = '', $set = [])
+    {
+        self::$updates[] = ['where' => $findWhere, 'set' => $set];
+        return true;
+    }
+}

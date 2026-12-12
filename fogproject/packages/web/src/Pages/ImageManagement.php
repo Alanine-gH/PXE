@@ -1,0 +1,3120 @@
+<?php
+/**
+ * Image management page
+ *
+ * PHP version 7.4+
+ *
+ * @category ImageManagement
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\Pages;
+
+use FOG\Audit\Audit;
+use FOG\Audit\ImagingStats;
+use FOG\Auth\Authorization;
+use FOG\Base\FOGPage;
+use FOG\Db\DatabaseManager;
+use FOG\Items\Architecture;
+use FOG\Items\BootPin;
+use FOG\Items\Image;
+use FOG\Items\MulticastSession;
+use FOG\Items\StorageGroup;
+use FOG\Items\StorageNode;
+use FOG\Items\TaskType;
+use FOG\Managers\ArchitectureManager;
+use FOG\Managers\ImageAssociationManager;
+use FOG\Managers\ImageManager;
+use FOG\Managers\ImagePartitionTypeManager;
+use FOG\Managers\ImageTypeManager;
+use FOG\Managers\MulticastSessionManager;
+use FOG\Managers\OSManager;
+use FOG\Managers\StorageGroupManager;
+use FOG\Router\HTTPResponseCodes;
+use FOG\Router\Route;
+use FOG\Util\ImageIntegrity;
+
+/**
+ * Image management page
+ *
+ * @category ImageManagement
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+class ImageManagement extends FOGPage
+{
+    /**
+     * The node this works off of.
+     *
+     * @var string
+     */
+    public $node = 'image';
+    /**
+     * Initializes the image class.
+     *
+     * @param string $name The name to load this as.
+     *
+     * @return void
+     */
+    public function __construct($name = '')
+    {
+        $this->name = _('Image Management');
+        parent::__construct($this->name);
+        $this->headerData = [
+            _('Image Name'),
+            _('Architecture'),
+            _('Sector Size'),
+            _('Protected'),
+            _('Enabled'),
+            _('Captured')
+        ];
+        // Each <th> carries its DataTables data key, the same contract the
+        // host grid uses. fog.image.list.js builds both its column list and
+        // its columnDefs targets from these rather than from hardcoded
+        // indexes: the renders here used to be pinned to targets 1 and 2, so
+        // inserting Architecture at position 1 slid the lock render onto the
+        // new column and the enabled render onto Protected, silently. Names
+        // cannot slide.
+        $this->attributes = [
+            ['data-col' => 'mainlink'],
+            ['data-col' => 'arch'],
+            ['data-col' => 'sectorsize'],
+            ['data-col' => 'protected'],
+            ['data-col' => 'isEnabled'],
+            ['data-col' => 'deployed']
+        ];
+    }
+    /**
+     * Resolve a storage node purely for displaying the image-path prefix.
+     *
+     * getMasterStorageNode() only returns a node that probes as online and
+     * throws "No master nodes available" otherwise. The path prefix it feeds
+     * is informational, so a transiently-offline (or absent) master node must
+     * not 500 the whole page. On that throw, fall back to a master node in the
+     * group ignoring online status, then to any node, and finally null so the
+     * caller can omit the prefix.
+     *
+     * @param StorageGroup $StorageGroup the group to resolve a node for
+     *
+     * @return \FOG\Items\StorageNode|null
+     */
+    private function _displayStorageNode($StorageGroup)
+    {
+        try {
+            return $StorageGroup->getMasterStorageNode();
+        } catch (\Exception $e) {
+            $getter = count($StorageGroup->get('enablednodes')) > 0
+                ? 'enablednodes'
+                : 'allnodes';
+            $ids = $StorageGroup->get($getter);
+            if (count($ids) < 1) {
+                return null;
+            }
+            $masterIds = Route::getIds(
+                'storagenode',
+                [
+                    'id' => $ids,
+                    'isEnabled' => 1,
+                    'isMaster' => 1
+                ]
+            );
+            if (count($masterIds) < 1) {
+                $masterIds = $ids;
+            }
+            $StorageNode = new StorageNode(array_shift($masterIds));
+            return $StorageNode->isValid() ? $StorageNode : null;
+        }
+    }
+    /**
+     * Builds the create-form fields (shared by add() and addModal()).
+     *
+     * @return array
+     */
+    protected function _addFields()
+    {
+        $image = filter_input(INPUT_POST, 'image');
+        $description = filter_input(INPUT_POST, 'description');
+        $storagegroup = (int)filter_input(INPUT_POST, 'storagegroup');
+        $os = (int)filter_input(INPUT_POST, 'os');
+        $imagetype = (int)filter_input(INPUT_POST, 'imagetype');
+        $imagepartitiontype = (int)filter_input(INPUT_POST, 'imagepartitiontype');
+        $compress = (int)filter_input(INPUT_POST, 'compression');
+        $imagemanage = filter_input(INPUT_POST, 'imagemanage');
+        $path = filter_input(INPUT_POST, 'path');
+        if ($storagegroup > 0) {
+            $sgID = $storagegroup;
+        } else {
+            $sgID = self::minId(Route::getIds('storagegroup', false));
+        }
+        $StorageGroup = new StorageGroup($sgID);
+        $StorageGroups = (new StorageGroupManager())
+            ->buildSelectBox(
+                $sgID,
+                '',
+                'id'
+            );
+        $StorageNode = $this->_displayStorageNode($StorageGroup);
+        $OSs = (new OSManager())
+            ->buildSelectBox($os);
+        $itID = 1;
+        if ($imagetype > 0) {
+            $itID = $imagetype;
+        }
+        $ImageTypes = (new ImageTypeManager())
+            ->buildSelectBox(
+                $itID,
+                '',
+                'id'
+            );
+        $iptID = 1;
+        if ($imagepartitiontype > 0) {
+            $iptID = $imagepartitiontype;
+        } else {
+            $iptID = 1;
+        }
+        $ImagePartitionTypes = (new ImagePartitionTypeManager())
+            ->buildSelectBox(
+                $iptID,
+                '',
+                'id'
+            );
+        $compression = self::getSetting('FOG_PIGZ_COMP');
+        if ($compress < 0 || $compress > 22) {
+            $compression = $compress;
+        }
+        if (!isset($imagemanage)) {
+            $imagemanage = self::getSetting('FOG_IMAGE_COMPRESSION_FORMAT_DEFAULT');
+        }
+        $format = sprintf(
+            '<select name="imagemanage" id="imagemanage" class="form-control">'
+            . '<option value="0"%s>%s</option>'
+            . '<option value="1"%s>%s</option>'
+            . '<option value="2"%s>%s</option>'
+            . '<option value="3"%s>%s</option>'
+            . '<option value="4"%s>%s</option>'
+            . '<option value="5"%s>%s</option>'
+            . '<option value="6"%s>%s</option>'
+            . '</select>',
+            (
+                $imagemanage == 0 ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Gzip'),
+            (
+                $imagemanage == 1 ?
+                ' selected' :
+                ''
+            ),
+            _('Partimage'),
+            (
+                $imagemanage == 2 ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Gzip Split 200MiB'),
+            (
+                $imagemanage == 3 ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Uncompressed'),
+            (
+                $imagemanage == 4 ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Uncompressed Split 200MiB'),
+            (
+                !$imagemanage || $imagemanage == 5 ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Zstd'),
+            (
+                $imagemanage == 6 ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Zstd Split 200MiB')
+        );
+
+        $labelClass = 'col-sm-3 col-form-label';
+
+        return [
+            // Input/Textarea elements
+            self::makeLabel(
+                $labelClass,
+                'image',
+                _('Image Name')
+            ) => self::makeInput(
+                'form-control imagename-input',
+                'image',
+                _('Image Name'),
+                'text',
+                'image',
+                $image,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'description',
+                _('Image Description')
+            ) => self::makeTextarea(
+                'form-control imagedescription-input',
+                'description',
+                _('Image Description'),
+                'description',
+                $description
+            ),
+            self::makeLabel(
+                $labelClass,
+                'path',
+                _('Image Path')
+            ) => '<div class="input-group">'
+            . ($StorageNode
+                ? '<span class="input-group-text">'
+                . \Initiator::e((string)$StorageNode->get('path'))
+                . '/'
+                . '</span>'
+                : '')
+            . self::makeInput(
+                'form-control imagepath-input',
+                'path',
+                _('Image Path'),
+                'text',
+                'path',
+                $path,
+                true
+            )
+            . '</div>',
+            self::makeLabel(
+                $labelClass,
+                'compression',
+                _('Image Compression Rating')
+            ) => self::makeInput(
+                'form-control slider imagecompression-input',
+                'compression',
+                '19',
+                'text',
+                'compression',
+                $compression,
+                false,
+                false,
+                -1,
+                -1,
+                'data-slider-min="0" '
+                . 'data-slider-max="22" '
+                . 'data-slider-step="1" '
+                . 'data-slider-value="' . $compression . '" '
+                . 'data-slider-orientation="horizontal" '
+                . 'data-slider-selection="before" '
+                . 'data-slider-tooltip="show" '
+                . 'data-slider-id="blue" '
+            ),
+            // Image Select elements.
+            self::makeLabel(
+                $labelClass,
+                'storagegroup',
+                _('Image Storage Group')
+            ) => $StorageGroups,
+            self::makeLabel(
+                $labelClass,
+                'os',
+                _('Image Operating System')
+            ) => $OSs,
+            self::makeLabel(
+                $labelClass,
+                'imagetype',
+                _('Image Type')
+                . '&nbsp;&nbsp;'
+                . self::makeInfoTooltip(
+                    'icon fas fa-circle-info fa-lg hand',
+                    'image-type-info',
+                    sprintf(
+                        _(
+                            'Image Type is a very important setting and can have'
+                            . ' a major impact on how your imaging works or fails.'
+                            . ' Please read more about the different image types'
+                            . ' and how to use them'
+                            . ' %1$sin our wiki%2$s before you choose!'
+                        ),
+                        '<a href="https://wiki.fogproject.org/wiki/index.php'
+                        . '?title=Managing_FOG#Images" target="_blank">',
+                        '</a>'
+                    )
+                )
+            ) => $ImageTypes,
+            self::makeLabel(
+                $labelClass,
+                'imagepartitiontype',
+                _('Image Partition')
+            ) => $ImagePartitionTypes,
+            self::makeLabel(
+                $labelClass,
+                'imagemanage',
+                _('Image Manager')
+            ) => $format,
+            // Checkboxes
+            self::makeLabel(
+                $labelClass,
+                'isEnabled',
+                _('Image Enabled')
+            ) => self::makeInput(
+                'imageenabled-input',
+                'isEnabled',
+                '',
+                'checkbox',
+                'isEnabled',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                'checked'
+            ),
+            self::makeLabel(
+                $labelClass,
+                'toReplicate',
+                _('Image Replicate')
+            ) => self::makeInput(
+                'imagereplicate-input',
+                'toReplicate',
+                '',
+                'checkbox',
+                'toReplicate',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                'checked'
+            )
+        ];
+    }
+    /**
+     * The form to display when adding a new image
+     * definition.
+     *
+     * @return void
+     */
+    public function add()
+    {
+        $this->renderAddForm(
+            'image',
+            _('Create New Image'),
+            'IMAGE_ADD_FIELDS',
+            'Image'
+        );
+    }
+    /**
+     * The form to display when adding a new image
+     * definition.
+     *
+     * @return void
+     */
+    public function addModal()
+    {
+        $this->renderAddModalForm(
+            'image',
+            'IMAGE_ADD_FIELDS',
+            'Image'
+        );
+    }
+    /**
+     * Actually save the new node.
+     *
+     * @return void
+     */
+    public function addPost()
+    {
+        $this->handleAddPost(
+            'Image',
+            'IMAGE_ADD',
+            _('Image added!'),
+            _('Image Create Success'),
+            _('Image Create Fail'),
+            function (&$serverFault) {
+                $image = trim(
+                    (string)filter_input(INPUT_POST, 'image')
+                );
+                $description = trim(
+                    (string)filter_input(INPUT_POST, 'description')
+                );
+                $storagegroup = (int)trim(
+                    (string)filter_input(INPUT_POST, 'storagegroup')
+                );
+                if (!$storagegroup) {
+                    $storagegroup = self::minId(Route::getIds('storagegroup', false));
+                }
+                $os = (int)trim(
+                    (string)filter_input(INPUT_POST, 'os')
+                );
+                $path = trim(
+                    (string)filter_input(INPUT_POST, 'path')
+                );
+                $imagetype = (int)trim(
+                    (string)filter_input(INPUT_POST, 'imagetype')
+                );
+                $imagepartitiontype = (int)trim(
+                    (string)filter_input(INPUT_POST, 'imagepartitiontype')
+                );
+                $isEnabled = (int)isset($_POST['isEnabled']);
+                $toReplicate = (int)isset($_POST['toReplicate']);
+                $compress = (int)trim(
+                    (string)filter_input(INPUT_POST, 'compression')
+                );
+                $imagemanage = (int)trim(
+                    (string)filter_input(INPUT_POST, 'imagemanage')
+                );
+                $exists = (new ImageManager())
+                    ->exists($image);
+                if ($exists) {
+                    throw new \Exception(
+                        _('An image already exists with this name!')
+                    );
+                }
+                if (in_array($path, ['postdownloadscripts','dev'])) {
+                    throw new \Exception(
+                        _('Please choose a different filename/path as this is reserved')
+                    );
+                }
+                $exists = (new ImageManager())
+                    ->exists($path, '', 'path');
+                if ($exists) {
+                    throw new \Exception(
+                        _('The path requested is already in use by another image!')
+                    );
+                }
+                $Image = (new Image())
+                    ->set('name', $image)
+                    ->set('description', $description)
+                    ->set('osID', $os)
+                    ->set('path', $path)
+                    ->set('imageTypeID', $imagetype)
+                    ->set('imagePartitionTypeID', $imagepartitiontype)
+                    ->set('compress', $compress)
+                    ->set('isEnabled', $isEnabled)
+                    ->set('format', $imagemanage)
+                    ->set('toReplicate', $toReplicate)
+                    ->addGroup($storagegroup);
+                if (!$Image->save()) {
+                    $serverFault = true;
+                    throw new \Exception(_('Add image failed!'));
+                }
+                /**
+                 * During image creation we only allow a single group anyway.
+                 * This will set it to be the primary master.
+                 */
+                Image::setPrimaryGroup($storagegroup, $Image->get('id'));
+                return $Image;
+            }
+        );
+    }
+    /**
+     * Diplay image general information.
+     *
+     * @return void
+     */
+    public function imageGeneral()
+    {
+        $image = (
+            filter_input(INPUT_POST, 'image') ?:
+            ($this->obj->get('name') ?: '')
+        );
+        $description = (
+            filter_input(INPUT_POST, 'description') ?:
+            ($this->obj->get('description') ?: '')
+        );
+        $StorageNode = $this->_displayStorageNode($this->obj->getStorageGroup());
+        $osID = (int)(
+            filter_input(INPUT_POST, 'os') ?:
+            ($this->obj->get('osID') ?: '')
+        );
+        $OSs = (new OSManager())
+            ->buildSelectBox($osID, '', 'id');
+        $path = (
+            filter_input(INPUT_POST, 'path') ?:
+            ($this->obj->get('path') ?: '')
+        );
+        $itID = (int)(
+            filter_input(INPUT_POST, 'imagetype') ?:
+            ($this->obj->get('imageTypeID') ?: '')
+        );
+        $ImageTypes = (new ImageTypeManager())
+            ->buildSelectBox($itID, '', 'id');
+        $iptID = (int)(
+            filter_input(INPUT_POST, 'imagepartitiontype') ?:
+            ($this->obj->get('imagePartitionTypeID') ?: '')
+        );
+        $ImagePartitionTypes = (new ImagePartitionTypeManager())
+            ->buildSelectBox($iptID, '', 'id');
+        // The architectures an admin may pick on an IMAGE, which is what
+        // `architectures.archIsAccess` is for -- the same flag taskTypes uses
+        // to say a task type belongs to hosts, to groups, or to both. An
+        // architecture flagged host-only never appears here.
+        //
+        // Editable, unlike the read-only Information card it replaces. A
+        // capture stamps this from the capturing host and always wins, but
+        // every image captured before schema step 370 reads "not recorded"
+        // and keeps reading that until someone recaptures it -- hours of work
+        // to record one fact the admin already knows. Setting it by hand is
+        // how those images join the compatibility check.
+        //
+        // Edit form only. An image being created has been captured from
+        // nothing, so the add form and its modal have nothing to offer but a
+        // guess.
+        //
+        // buildSelectBox() treats an empty filter as "no filter" and would
+        // then offer every row, so an empty pick list has to be spelled as an
+        // id that matches nothing rather than as nothing.
+        $archID = (
+            filter_input(INPUT_POST, 'archID') ?:
+            ($this->obj->get('archID') ?: '')
+        );
+        $archIds = array_keys(Architecture::pickable('image'));
+        if (count($archIds) < 1) {
+            $archIds = [0];
+        }
+        $Architectures = (new ArchitectureManager())
+            ->buildSelectBox($archID, 'archID', 'name', $archIds);
+        $isprot = (
+            isset($_POST['isProtected']) ? 'checked' :
+            ($this->obj->get('protected') ? 'checked' : '')
+        );
+        $isen = (
+            isset($_POST['isEnabled']) ? 'checked' :
+            ($this->obj->get('isEnabled') ? 'checked' : '')
+        );
+        $torep = (
+            isset($_POST['toReplicate']) ? 'checked' :
+            ($this->obj->get('toReplicate') ? 'checked' : '')
+        );
+        $compression = (int)(
+            filter_input(INPUT_POST, 'compress') ?:
+            ($this->obj->get('compress') ?: '')
+        );
+        $imagemanage = (int)(
+            filter_input(INPUT_POST, 'imagemanage') ?:
+            ($this->obj->get('format') ?: '')
+        );
+        $format = sprintf(
+            '<select name="imagemanage" id="imagemanage" class="form-control">'
+            . '<option value="0"%s>%s</option>'
+            . '<option value="1"%s>%s</option>'
+            . '<option value="2"%s>%s</option>'
+            . '<option value="3"%s>%s</option>'
+            . '<option value="4"%s>%s</option>'
+            . '<option value="5"%s>%s</option>'
+            . '<option value="6"%s>%s</option>'
+            . '</select>',
+            (
+                !$imagemanage ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Gzip'),
+            (
+                $imagemanage == 1 ?
+                ' selected' :
+                ''
+            ),
+            _('Partimage'),
+            (
+                $imagemanage == 2 ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Gzip Split 200MiB'),
+            (
+                $imagemanage == 3 ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Uncompressed'),
+            (
+                $imagemanage == 4 ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Uncompressed Split 200MiB'),
+            (
+                $imagemanage == 5 ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Zstd'),
+            (
+                $imagemanage == 6 ?
+                ' selected' :
+                ''
+            ),
+            _('Partclone Zstd Split 200MiB')
+        );
+
+        $labelClass = 'col-sm-3 col-form-label';
+
+        $fields = [
+            // Input/Textarea elements
+            self::makeLabel(
+                $labelClass,
+                'image',
+                _('Image Name')
+            ) => self::makeInput(
+                'form-control imagename-input',
+                'image',
+                _('Image Name'),
+                'text',
+                'image',
+                $image,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'description',
+                _('Image Description')
+            ) => self::makeTextarea(
+                'form-control imagedescription-input',
+                'description',
+                _('Image Description'),
+                'description',
+                $description
+            ),
+            self::makeLabel(
+                $labelClass,
+                'path',
+                _('Image Path')
+            ) => '<div class="input-group">'
+            . ($StorageNode
+                ? '<span class="input-group-text">'
+                . \Initiator::e((string)$StorageNode->get('path'))
+                . '/'
+                . '</span>'
+                : '')
+            . self::makeInput(
+                'form-control imagepath-input',
+                'path',
+                _('Image Path'),
+                'text',
+                'path',
+                $path,
+                true
+            )
+            . '</div>',
+            self::makeLabel(
+                $labelClass,
+                'compression',
+                _('Image Compression Rating')
+            ) => self::makeInput(
+                'form-control slider imagecompression-input',
+                'compression',
+                '19',
+                'text',
+                'compression',
+                $compression,
+                false,
+                false,
+                -1,
+                -1,
+                'data-slider-min="0" '
+                . 'data-slider-max="22" '
+                . 'data-slider-step="1" '
+                . 'data-slider-value="' . $compression . '" '
+                . 'data-slider-orientation="horizontal" '
+                . 'data-slider-selection="before" '
+                . 'data-slider-tooltip="show" '
+                . 'data-slider-id="blue" '
+            ),
+            // Image Select elements.
+            self::makeLabel(
+                $labelClass,
+                'os',
+                _('Image Operating System')
+            ) => $OSs,
+            self::makeLabel(
+                $labelClass,
+                'imagetype',
+                _('Image Type')
+                . '&nbsp;&nbsp;'
+                . self::makeInfoTooltip(
+                    'icon fas fa-circle-info fa-lg hand',
+                    'image-type-info',
+                    sprintf(
+                        _(
+                            'Image Type is a very important setting and can have'
+                            . ' a major impact on how your imaging works or fails.'
+                            . ' Please read more about the different image types'
+                            . ' and how to use them'
+                            . ' %1$sin our wiki%2$s before you choose!'
+                        ),
+                        '<a href="https://wiki.fogproject.org/wiki/index.php'
+                        . '?title=Managing_FOG#Images" target="_blank">',
+                        '</a>'
+                    )
+                )
+            ) => $ImageTypes,
+            self::makeLabel(
+                $labelClass,
+                'imagepartitiontype',
+                _('Image Partition')
+            ) => $ImagePartitionTypes,
+            self::makeLabel(
+                $labelClass,
+                'archID',
+                _('Architecture')
+            ) => $Architectures,
+            self::makeLabel(
+                $labelClass,
+                'imagemanage',
+                _('Image Manager')
+            ) => $format,
+            // Checkboxes
+            self::makeLabel(
+                $labelClass,
+                'isProtected',
+                _('Image Protected')
+            ) => self::makeInput(
+                'imageprotected-input',
+                'isProtected',
+                '',
+                'checkbox',
+                'isProtected',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                $isprot
+            ),
+            self::makeLabel(
+                $labelClass,
+                'isEnabled',
+                _('Image Enabled')
+            ) => self::makeInput(
+                'imageenabled-input',
+                'isEnabled',
+                '',
+                'checkbox',
+                'isEnabled',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                $isen
+            ),
+            self::makeLabel(
+                $labelClass,
+                'toReplicate',
+                _('Image Replicate')
+            ) => self::makeInput(
+                'imagereplicaet-input',
+                'toReplicate',
+                '',
+                'checkbox',
+                'toReplicate',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                $torep
+            )
+        ];
+
+        $buttons = self::makeButton(
+            'general-send',
+            _('Update'),
+            'btn btn-primary float-end'
+        );
+        $buttons .= self::makeButton(
+            'general-delete',
+            _('Delete'),
+            'btn btn-danger float-start'
+        );
+
+        self::$HookManager->processEvent(
+            'IMAGE_GENERAL_FIELDS',
+            [
+                'fields' => &$fields,
+                'buttons' => &$buttons,
+                'Image' => &$this->obj
+            ]
+        );
+        $rendered = self::formFields($fields);
+        unset($fields);
+
+        $this->renderGeneralForm('image', $rendered, $buttons);
+    }
+    /**
+     * Update the general post
+     *
+     * @return void
+     */
+    public function imageGeneralPost()
+    {
+        self::checkAuthAndCSRF();
+        $image = trim(
+            (string)filter_input(INPUT_POST, 'image')
+        );
+        $description = trim(
+            (string)filter_input(INPUT_POST, 'description')
+        );
+        $osID = (int)trim(
+            (string)filter_input(INPUT_POST, 'os')
+        );
+        $path = trim(
+            (string)filter_input(INPUT_POST, 'path')
+        );
+        $itID = (int)trim(
+            (string)filter_input(INPUT_POST, 'imagetype')
+        );
+        $iptID = (int)trim(
+            (string)filter_input(INPUT_POST, 'imagepartitiontype')
+        );
+        // The blank "- Please select -" option means "not recorded", which is
+        // a real value here and not the absence of one: Architecture::canRun()
+        // reads it as "nothing to contradict" and allows the deploy. Stored as
+        // NULL rather than 0 so it reads the same as an image nobody has ever
+        // touched.
+        $archID = trim(
+            (string)filter_input(INPUT_POST, 'archID')
+        );
+        $archID = '' === $archID ? null : (int)$archID;
+        $protected = (int)isset($_POST['isProtected']);
+        $isEnabled = (int)isset($_POST['isEnabled']);
+        $toReplicate = (int)isset($_POST['toReplicate']);
+        $exists = (new ImageManager())->exists($image);
+        $compress = (int)trim(
+            (string)filter_input(INPUT_POST, 'compression')
+        );
+        if ($this->obj->get('name') != $image && $exists) {
+            throw new \Exception(_('An image with this name already exists!'));
+        }
+        $imagemanage = (int)trim(
+            (string)filter_input(INPUT_POST, 'imagemanage')
+        );
+        $this->obj
+            ->set('name', $image)
+            ->set('description', $description)
+            ->set('osID', $osID)
+            ->set('path', $path)
+            ->set('imageTypeID', $itID)
+            ->set('imagePartitionTypeID', $iptID)
+            ->set('archID', $archID)
+            ->set('format', $imagemanage)
+            ->set('protected', $protected)
+            ->set('compress', $compress)
+            ->set('isEnabled', $isEnabled)
+            ->set('toReplicate', $toReplicate);
+    }
+    /**
+     * Display image storage groups.
+     *
+     * @return void
+     */
+    public function imageStoragegroups()
+    {
+        // Storage Group Associations
+        $this->renderAssocTab(
+            'image-storagegroup',
+            _('Image Storage Group Associations'),
+            _('Storage Group Name'),
+            'storagegroup',
+            'btn btn-primary float-end'
+        );
+
+        $props = ' method="post" action="'
+            . self::makeTabUpdateURL(
+                'image-storagegroup',
+                $this->obj->get('id')
+            )
+            . '" ';
+
+        // Primary Storage Group
+        $buttons = self::makeButton(
+            'image-storagegroup-primary-send',
+            _('Update'),
+            'btn btn-primary float-end',
+            $props
+        );
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">';
+        echo _('Image Primary Storage Group');
+        echo '</h4>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        echo '<span id="storagegroupselector"></span>';
+        echo '</div>';
+        echo '<div class="card-footer">';
+        echo $buttons;
+        echo '</div>';
+        echo '</div>';
+    }
+    /**
+     * Image storage groups post.
+     *
+     * @return void
+     */
+    public function imageStoragegroupPost()
+    {
+        self::checkAuthAndCSRF();
+        if (isset($_POST['confirmadd'])) {
+            $storagegroup = filter_input_array(
+                INPUT_POST,
+                [
+                    'additems' => [
+                        'flags' => FILTER_REQUIRE_ARRAY
+                    ]
+                ]
+            );
+            $storagegroup = $storagegroup['additems'];
+            if (count($storagegroup ?: []) > 0) {
+                $this->obj->addGroup($storagegroup);
+            }
+        }
+        if (isset($_POST['confirmdel'])) {
+            $storagegroup = filter_input_array(
+                INPUT_POST,
+                [
+                    'remitems' => [
+                        'flags' => FILTER_REQUIRE_ARRAY
+                    ]
+                ]
+            );
+            $storagegroup = $storagegroup['remitems'];
+            if (count($storagegroup ?: []) > 0) {
+                $this->obj->removeGroup($storagegroup);
+            }
+        }
+        if (isset($_POST['confirmprimary'])) {
+            $primary = filter_input(
+                INPUT_POST,
+                'primary'
+            );
+            $storagegroups = array_diff(
+                $this->obj->get('storagegroups'),
+                [$primary]
+            );
+            (new ImageAssociationManager())->update(
+                [
+                    'imageID' => $this->obj->get('id'),
+                    'storagegroupID' => $storagegroups,
+                    'primary' => '1'
+                ],
+                '',
+                ['primary' => '0']
+            );
+            if ($primary) {
+                (new ImageAssociationManager())->update(
+                    [
+                        'imageID' => $this->obj->get('id'),
+                        'storagegroupID' => $primary,
+                        'primary' => ['0', '']
+                    ],
+                    '',
+                    ['primary' => 1]
+                );
+            }
+        }
+    }
+    /**
+     * Image hosts tab
+     *
+     * @return void
+     */
+    public function imageHosts()
+    {
+        $this->renderAssocTab(
+            'image-host',
+            _('Image Host Associations'),
+            _('Host name'),
+            'host'
+        );
+    }
+    /**
+     * Image host post elements
+     *
+     * @return void
+     */
+    public function imageHostPost()
+    {
+        $this->assocPost('addHost', 'removeHost');
+    }
+    /**
+     * Edit this image
+     *
+     * @return void
+     */
+    public function edit()
+    {
+        $this->notes = [
+            _('Image') => $this->obj->get('name'),
+            _('OS') => $this->obj->getOS()->get('name'),
+            _('Image Type') => $this->obj->getImageType()->get('name'),
+            _('Last Captured') => self::dateOrNever(
+                $this->obj->get('deployed'),
+                'images',
+                'imageLastDeploy'
+            ),
+            _('Size on Server') => self::formatByteSize($this->obj->get('srvsize')),
+            _('Primary Storage Group') => $this->obj->getStorageGroup()->get('name')
+        ];
+        // Info-card notes that mirror a General-tab control, so the card
+        // tracks the form instead of going stale until the next page
+        // load. Keys must match $notes exactly; notes left out here (the
+        // association counts, and anything no control on this page can
+        // change) keep their server-rendered value.
+        $this->noteSources = [
+            _('Image') => '#image',
+            _('OS') => '#os',
+            _('Image Type') => '#imagetype'
+        ];
+        $tabData = [];
+
+        $tabData[] = [
+            'name' => _('General'),
+            'id' => 'image-general',
+            'generator' => function () {
+                $this->imageGeneral();
+            }
+        ];
+
+        // Associations
+        $tabData[] = [
+            'tabs' => [
+                'name' => _('Associations'),
+                'tabData' => [
+                    [
+                        'name' => _('Hosts'),
+                        'id' => 'image-host',
+                        'generator' => function () {
+                            $this->imageHosts();
+                        }
+                    ],
+                    [
+                        'name' => _('Storage Groups'),
+                        'id' => 'image-storagegroup',
+                        'generator' => function () {
+                            $this->imageStoragegroups();
+                        }
+                    ]
+                ]
+            ]
+        ];
+
+        // Integrity (#2429). Read-only for a viewer; the Verify Image button
+        // inside it is drawn only for a user who may edit the image.
+        $tabData[] = [
+            'name' => _('Integrity'),
+            'id' => 'image-integrity',
+            'generator' => function () {
+                $this->imageIntegrity();
+            }
+        ];
+
+        // Boot PIN (#2213). A PIN deploys this image to any host that types
+        // it at the iPXE menu, so the tab exists only for a user who may task.
+        if (Authorization::can('task.task')) {
+            $tabData[] = [
+                'name' => _('Boot PIN'),
+                'id' => 'image-bootpin',
+                'generator' => function () {
+                    $this->imageBootPin();
+                }
+            ];
+        }
+
+        // Information
+        $tabData[] = [
+            'name' => _('Information'),
+            'id' => 'image-information',
+            'generator' => function () {
+                $this->imageInformation();
+            }
+        ];
+        $this->renderEditTabs($tabData, $this->obj);
+    }
+    /**
+     * Creates the boot PIN tab: one button that requests a PIN for this
+     * image, and the modal that shows it.
+     *
+     * The tab holds no form, so nothing it renders can submit one. The
+     * click is bound in fog.image.edit.js; the Content Security Policy
+     * refuses an inline handler.
+     *
+     * @return void
+     */
+    public function imageBootPin()
+    {
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">';
+        echo _('Deploy Image by PIN');
+        echo '</h4>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        echo '<p>';
+        echo _('A PIN lets a technician deploy this image from the iPXE '
+            . 'menu with no username and no password.');
+        echo ' ';
+        echo _('At the menu, pick Deploy Image by PIN and type the PIN.');
+        echo '</p>';
+        echo '<p>';
+        echo _('The PIN works for any number of hosts until it expires or '
+            . 'is revoked. It deploys this image only. A host keeps its own '
+            . 'assigned image.');
+        echo '</p>';
+        echo '</div>';
+        echo '<div class="card-footer">';
+        echo self::makeButton(
+            'image-request-pin',
+            _('Request PIN'),
+            'btn btn-primary float-end',
+            'type="button"'
+        );
+        echo '</div>';
+        echo '</div>';
+        echo $this->_bootPinModal();
+    }
+    /**
+     * The sentence under a newly requested image PIN.
+     *
+     * An image PIN keeps an encrypted copy only when the server has a
+     * Reveal PIN key (BootPin::revealKey()), so the text depends on it.
+     *
+     * @param bool $canReveal Whether the server can keep a copy.
+     *
+     * @return string
+     */
+    public static function pinResultNote($canReveal)
+    {
+        return $canReveal
+            ? _('A user with the Reveal PIN permission can show it again '
+                . 'from FOG Configuration, Boot PINs, while it is still '
+                . 'active.')
+            : _('This is the only time it is shown.');
+    }
+    /**
+     * The modal that shows a requested boot PIN.
+     *
+     * The PIN lands here and nowhere else, and closing the modal clears it,
+     * because the server cannot show it again.
+     *
+     * @return string
+     */
+    private function _bootPinModal()
+    {
+        return self::makeModal(
+            'image-boot-pin-modal',
+            '<h4 class="card-title">'
+            . _('Boot PIN')
+            . '</h4>',
+            // Two states in one modal. The request state asks how long the
+            // PIN works and issues nothing; the result state shows the PIN.
+            // fog.image.edit.js swaps them with d-none.
+            self::bootPinRequestFields('image-boot-pin')
+            . self::_bootPinModeFields()
+            . '<div id="image-boot-pin-result" class="d-none">'
+            . '<p>'
+            . _('Type this PIN at the iPXE menu, under Deploy Image by '
+                . 'PIN. It deploys this image only.')
+            . '</p>'
+            . '<input type="text" class="form-control form-control-lg '
+            . 'text-center" readonly id="image-boot-pin-value"/>'
+            . '<p class="mt-3">'
+            . _('Expires')
+            . ': <span id="image-boot-pin-expires"></span></p>'
+            . '<p>'
+            . self::pinResultNote(null !== BootPin::revealKey())
+            . '</p>'
+            . '</div>',
+            // A dismiss takes the outline secondary on the left and the
+            // commit takes the primary on the right; the footer is flex, so
+            // the classes place them, not the order. Done replaces both once
+            // the PIN is shown.
+            self::makeButton(
+                'image-boot-pin-cancel',
+                _('Cancel'),
+                'btn btn-outline-secondary float-start',
+                'type="button" data-bs-dismiss="modal"'
+            )
+            . self::makeButton(
+                'image-boot-pin-submit',
+                _('Request PIN'),
+                'btn btn-primary float-end',
+                'type="button"'
+            )
+            . self::makeButton(
+                'image-boot-pin-close',
+                _('Done'),
+                'btn btn-outline-secondary float-start d-none',
+                'data-bs-dismiss="modal"'
+            ),
+            '',
+            'success'
+        );
+    }
+    /**
+     * The Unattended deploy box of the image PIN request state (#2639).
+     *
+     * Unticked by default. While it is ticked, fog.image.edit.js shows the
+     * warning line with the expiry the lifetime fields give: lifetime()'s
+     * expires, or now plus the default lifetime when the fields are empty,
+     * or no date while the lifetime is an error. The warning blocks
+     * nothing; the administrator decides what lifetime to accept. The texts
+     * are rendered here with _() into data- attributes, so the JS carries
+     * no English.
+     *
+     * @return string
+     */
+    private static function _bootPinModeFields()
+    {
+        $data = [
+            'default-minutes' => (string)BootPin::pinMinutes(),
+            // %1$s is the expiry, in this computer's clock.
+            'warning' => _('Any computer that boots this PIN is erased and '
+                . 'deployed with no confirmation, until %1$s. A longer '
+                . 'lifetime gives more time to guess the PIN.'),
+            'warning-no-date' => _('Any computer that boots this PIN is '
+                . 'erased and deployed with no confirmation, until the PIN '
+                . 'expires. A longer lifetime gives more time to guess the '
+                . 'PIN.')
+        ];
+        return '<div id="image-boot-pin-mode" class="mt-3">'
+            . '<div class="form-check">'
+            . '<input class="form-check-input" type="checkbox" '
+            . 'id="image-boot-pin-unattended"/>'
+            . '<label class="form-check-label" '
+            . 'for="image-boot-pin-unattended">'
+            . _('Unattended deploy: skip the image confirmation')
+            . '</label>'
+            . '</div>'
+            . '<p class="form-text">'
+            . _('The deploy starts as soon as the PIN is entered. The disk '
+                . 'checks still run.')
+            . '</p>'
+            . '<div id="image-boot-pin-unattended-warning" '
+            . 'class="alert alert-warning d-none" role="alert"'
+            . self::dataAttributes($data)
+            . '></div>'
+            . '</div>';
+    }
+    /**
+     * Dispatch anchor for sub=requestpin. A GET never does the work.
+     *
+     * FOGPageManager::render() looks the BASE method up first, so a sub that
+     * exists only as requestpinPost() would fall through to the node's
+     * default page and answer 200 (see TaskManagement::requestpin()).
+     *
+     * @return void
+     */
+    public function requestpin()
+    {
+        header('Content-type: application/json');
+        $this->jsonSend(
+            HTTPResponseCodes::HTTP_METHOD_NOT_ALLOWED,
+            json_encode(
+                [
+                    'error' => _('This endpoint only accepts POST.'),
+                    'title' => _('Boot PIN Failed')
+                ]
+            )
+        );
+    }
+    /**
+     * Requests a boot PIN for one image.
+     *
+     * The route-level permission is task.task (Authorization::SUB_OVERRIDES).
+     * BootPin::issueForImage() adds the Deploy task type, the same gate Deploy
+     * Image applies, and the PIN is returned in this answer only.
+     *
+     * @return void
+     */
+    public function requestpinPost()
+    {
+        self::checkAuthAndCSRF();
+        header('Content-type: application/json');
+        try {
+            // "imageid", not "id", the name the task page also avoids: the
+            // page constructor loads `id` as this page's own object and
+            // answers 404 for one that does not exist, before this sub runs.
+            $id = (int)filter_input(INPUT_POST, 'imageid', FILTER_VALIDATE_INT);
+            // No value means the default lifetime. Text that is not an int
+            // becomes false, which issueForImage() refuses with 400
+            // rather than quietly using the default.
+            $minutes = filter_input(INPUT_POST, 'minutes');
+            $minutes = (null === $minutes || '' === $minutes)
+                ? null
+                : filter_var($minutes, FILTER_VALIDATE_INT);
+            // The Unattended deploy box (#2639). Anything that is not a
+            // true value, or no value, issues an interactive PIN.
+            $unattended = true === filter_input(
+                INPUT_POST,
+                'unattended',
+                FILTER_VALIDATE_BOOLEAN
+            );
+            // issueForImage() answers 404 for an id this user cannot see.
+            $issued = BootPin::issueForImage(
+                $id,
+                (int)self::$FOGUser->get('id'),
+                $minutes,
+                $unattended
+            );
+            $code = HTTPResponseCodes::HTTP_CREATED;
+            $msg = json_encode(
+                [
+                    'msg' => _('Boot PIN issued.'),
+                    'title' => _('Boot PIN'),
+                    'pin' => $issued['pin'],
+                    'expires' => self::formatTime(
+                        $issued['expires'],
+                        'Y-m-d H:i:s'
+                    )
+                ]
+            );
+        } catch (\Exception $e) {
+            $code = (int)$e->getCode();
+            if ($code < 400 || $code > 599) {
+                $code = HTTPResponseCodes::HTTP_BAD_REQUEST;
+            }
+            $msg = json_encode(
+                [
+                    'error' => $e->getMessage(),
+                    'title' => _('Boot PIN Failed')
+                ]
+            );
+        }
+        $this->jsonSend($code, $msg);
+    }
+    /**
+     * The text the integrity table needs, translated here and not in JS.
+     *
+     * Shared by the Integrity tab and the Images Overview, which draw the
+     * same badge from the same derived state.
+     *
+     * @return array
+     */
+    private static function _integrityI18n()
+    {
+        $states = [];
+        foreach (array_keys(ImageIntegrity::STATES) as $state) {
+            $states[$state] = ImageIntegrity::label($state);
+        }
+        return [
+            'states' => $states,
+            'colors' => ImageIntegrity::STATES,
+            'none' => _('No storage node is assigned to this image.'),
+            'never' => _('Never'),
+            'seconds' => _('seconds'),
+            'noFailures' => _('None'),
+            'master' => _('Master node'),
+            'replica' => _('Replica node'),
+            'disabled' => _('Disabled'),
+            'primary' => _('Primary'),
+            'staleGeneration' => _('Checked at generation {checked}. The image is now at generation {current}.'),
+            // The script picks one by the count. ngettext() with 1 and with
+            // 2 gives the translator's singular and plural form.
+            'failureCountOne' => ngettext('{count} problem', '{count} problems', 1),
+            'failureCount' => ngettext('{count} problem', '{count} problems', 2),
+            'failureCapped' => _('Showing the first {shown} of {count}.'),
+            'problems' => [
+                'missing' => _('Missing'),
+                'size' => _('Size differs'),
+                'checksum' => _('Checksum differs'),
+                'extra' => _('Extra file')
+            ]
+        ];
+    }
+    /**
+     * Creates the image integrity tab: one row for each storage node, and the
+     * button that asks every node to verify the image again.
+     *
+     * The tab holds no form. fog.image.edit.js draws the rows from the
+     * data attribute and binds the click; the Content Security Policy refuses
+     * an inline handler. The service does the hashing, so the button only
+     * asks and the rows say Pending until the service next runs.
+     *
+     * @return void
+     */
+    public function imageIntegrity()
+    {
+        $rows = ImageIntegrity::rows((int)$this->obj->get('id'));
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">';
+        echo _('Image Integrity');
+        echo '</h4>';
+        echo '<br/>';
+        echo _('FOG records the checksum of every file of this image when the image is captured.');
+        echo ' ';
+        echo _('Each storage node compares the files it holds with that record.');
+        echo '</div>';
+        echo '<div class="card-body table-responsive">';
+        echo '<table id="image-integrity-table" '
+            . 'class="table table-sm table-striped mb-0" data-rows="'
+            . \Initiator::e((string)json_encode($rows))
+            . '" data-i18n="'
+            . \Initiator::e((string)json_encode(self::_integrityI18n()))
+            . '">';
+        echo '<thead><tr>';
+        foreach (
+            [
+                _('Storage Node'),
+                _('Storage Group'),
+                _('State'),
+                _('Generation'),
+                _('Last Attempt'),
+                _('Last Success'),
+                _('Last Full Read'),
+                _('Duration'),
+                _('Problems')
+            ] as $heading
+        ) {
+            echo '<th>' . \Initiator::e($heading) . '</th>';
+        }
+        echo '</tr></thead><tbody></tbody></table>';
+        echo '<p class="form-text mb-0">';
+        echo _('A node checks its images on a schedule. Verify Image asks every node to check this image again now.');
+        echo '</p>';
+        echo '</div>';
+        if (Authorization::can('image.edit')) {
+            echo '<div class="card-footer">';
+            echo self::makeButton(
+                'image-verify',
+                _('Verify Image'),
+                'btn btn-primary float-end',
+                'type="button"'
+            );
+            echo '</div>';
+        }
+        echo '</div>';
+    }
+    /**
+     * Dispatch anchor for sub=verifyimage. A GET never does the work.
+     *
+     * FOGPageManager::render() looks the BASE method up first, so a sub that
+     * exists only as verifyimagePost() would fall through to the node's
+     * default page and answer 200 (see requestpin()).
+     *
+     * @return void
+     */
+    public function verifyimage()
+    {
+        header('Content-type: application/json');
+        $this->jsonSend(
+            HTTPResponseCodes::HTTP_METHOD_NOT_ALLOWED,
+            json_encode(
+                [
+                    'error' => _('This endpoint only accepts POST.'),
+                    'title' => _('Verify Image Failed')
+                ]
+            )
+        );
+    }
+    /**
+     * The image id a Verify Image click posts.
+     *
+     * "imageid", not "id": the page constructor loads `id` as this page's
+     * own object, as requestpinPost() explains. A method of its own so a
+     * test can post an id without a web server.
+     *
+     * @return int
+     */
+    protected function _postedImageID()
+    {
+        return (int)filter_input(INPUT_POST, 'imageid', FILTER_VALIDATE_INT);
+    }
+    /**
+     * Asks every storage node of the image to verify it, and answers with
+     * the rows so the tab can redraw.
+     *
+     * The route-level permission is image.edit (Authorization::SUB_OVERRIDES).
+     *
+     * @return void
+     */
+    public function verifyimagePost()
+    {
+        self::checkAuthAndCSRF();
+        header('Content-type: application/json');
+        try {
+            $id = $this->_postedImageID();
+            // An image this user cannot see (site scope) is not one they can
+            // ask for a verify, and the answer is the one for a missing
+            // image. objectInScope() is the predicate behind
+            // requireApiObjectScope(), which guards the REST route for the
+            // same request. The permission alone (image.edit) is not the
+            // scope.
+            // The image is loaded only after the scope check, as before.
+            $Image = null;
+            if ($id < 1
+                || !Authorization::objectInScope('image', $id)
+                || !($Image = new Image($id))->isValid()
+            ) {
+                throw new \Exception(
+                    _('No such image.'),
+                    HTTPResponseCodes::HTTP_NOT_FOUND
+                );
+            }
+            ImageIntegrity::request($id);
+            // The request is the one thing an administrator does in the
+            // integrity feature, so it gets its own row (#2429, ADR 0021).
+            // The actor is the signed-in user, which record() fills in. The
+            // permission is the one the route required.
+            Audit::record(
+                ImageIntegrity::requestAuditRow($id, $Image->get('name'))
+            );
+            $code = HTTPResponseCodes::HTTP_ACCEPTED;
+            $msg = json_encode(
+                [
+                    'msg' => _('Verification requested.'),
+                    'title' => _('Verify Image'),
+                    'rows' => ImageIntegrity::rows($id)
+                ]
+            );
+        } catch (\Exception $e) {
+            $code = (int)$e->getCode();
+            if ($code < 400 || $code > 599) {
+                $code = HTTPResponseCodes::HTTP_BAD_REQUEST;
+            }
+            $msg = json_encode(
+                [
+                    'error' => $e->getMessage(),
+                    'title' => _('Verify Image Failed')
+                ]
+            );
+        }
+        $this->jsonSend($code, $msg);
+    }
+    /**
+     * Creates the image information tab.
+     *
+     * @return void
+     */
+    public function imageInformation()
+    {
+        // Architecture. Read-only HERE -- it is stamped from the capturing
+        // host by TaskQueue::_moveUpload(), so what this tab shows is an
+        // observation. The picker on the General tab is for the other case:
+        // an image captured before schema step 370, which has no observation
+        // and never will unless it is recaptured.
+        //
+        // Named rather than blank when unrecorded: a blank cell reads as x86
+        // to anyone scanning, which is the assumption this whole relation
+        // exists to stop.
+        $imgArch = (string)$this->obj->get('arch')->get('name');
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">';
+        echo _('Architecture');
+        echo '</h4>';
+        echo '<br/>';
+        echo _('The architecture of the machine this image was captured from.');
+        echo ' ';
+        echo _('FOG refuses to deploy an image to a host that cannot run it.');
+        echo '<div class="card-tools float-end">';
+        echo self::$FOGCollapseBox;
+        echo self::$FOGCloseBox;
+        echo '</div>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        if ('' === $imgArch) {
+            echo '<span class="text-muted">';
+            echo _('Not recorded');
+            echo ' &mdash; ';
+            echo _('captured before FOG tracked this. Set it on the General tab, or it will be set the next time this image is captured.');
+            echo '</span>';
+        } else {
+            echo '<code>' . htmlentities($imgArch, ENT_QUOTES, 'utf-8') . '</code>';
+        }
+        echo '</div>';
+        echo '</div>';
+        // Sector size. The other half of "can this image go on that disk",
+        // and the half FOS has been refusing on since ADR-0005 without the
+        // server ever being able to show it.
+        $sectorLabel = Image::sectorSizeLabel($this->obj->get('sectorsize'));
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">';
+        echo _('Sector Size');
+        echo '</h4>';
+        echo '<br/>';
+        echo _('The logical sector size of the disk this image was captured from.');
+        echo ' ';
+        echo _('An image cannot be deployed to a disk with a different logical sector size -- partition and filesystem geometry cannot be translated between them.');
+        echo '<div class="card-tools float-end">';
+        echo self::$FOGCollapseBox;
+        echo self::$FOGCloseBox;
+        echo '</div>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        if ('' === $sectorLabel) {
+            echo '<span class="text-muted">';
+            echo _('Not recorded');
+            echo ' &mdash; ';
+            echo _('captured before FOG tracked this, or by a FOS build whose partition dump predates the sector-size field. It will be set the next time this image is captured.');
+            echo '</span>';
+        } else {
+            echo '<code>' . htmlentities($sectorLabel, ENT_QUOTES, 'utf-8') . '</code>';
+        }
+        echo '</div>';
+        echo '</div>';
+        // Size on server
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">';
+        echo _('On Server Size');
+        echo '</h4>';
+        echo '<br/>';
+        echo _('This is the amount of physical disk space');
+        echo ' ';
+        echo _('this image is taking on the server.');
+        echo _('Please note, the data here does not indicate');
+        echo ' ';
+        echo _('that there is or is not an issue. It just gives you an idea');
+        echo ' ';
+        echo _('of how much disk space the image is using.');
+        echo '<div class="card-tools float-end">';
+        echo self::$FOGCollapseBox;
+        echo self::$FOGCloseBox;
+        echo '</div>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        echo self::formatByteSize($this->obj->get('srvsize'));
+        echo '</div>';
+        echo '</div>';
+        // Client Size needed
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">';
+        echo _('Host HDD Size');
+        echo '</h4>';
+        echo '<br/>';
+        echo _('This is the minimum space for the host this is deploying to.');
+        echo ' ';
+        echo _('Please note, the data here does not indicate');
+        echo ' ';
+        echo _('that there is or is not an issue. It just gives you an idea');
+        echo ' ';
+        echo _('of how big a disk the image will need.');
+        echo '<div class="card-tools float-end">';
+        echo self::$FOGCollapseBox;
+        echo self::$FOGCloseBox;
+        echo '</div>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        echo self::formatByteSize(
+            array_sum(
+                array_map('intval', explode(':', $this->obj->get('size')) ?? [0])
+            )
+        );
+        echo '</div>';
+        echo '</div>';
+    }
+    /**
+     * Submit save/update the image.
+     *
+     * @return void
+     */
+    public function editPost()
+    {
+        $this->handleEditPost(
+            'Image',
+            'IMAGE_EDIT',
+            _('Image updated!'),
+            _('Image Update Success'),
+            _('Image Update Fail'),
+            function (&$serverFault) {
+                global $tab;
+                switch ($tab) {
+                    case 'image-general':
+                        $this->imageGeneralPost();
+                        break;
+                    case 'image-storagegroup':
+                        $this->imageStoragegroupPost();
+                        break;
+                    case 'image-host':
+                        $this->imageHostPost();
+                }
+                if (!$this->obj->save()) {
+                    $serverFault = true;
+                    throw new \Exception(_('Image update failed!'));
+                }
+            }
+        );
+    }
+    /**
+     * Creates the session create form modal elements.
+     *
+     * @return string
+     */
+    public function sessionCreateModal()
+    {
+        $sessionname = filter_input(INPUT_POST, 'sessionname');
+        $sessioncount = filter_input(INPUT_POST, 'sessioncount');
+        $sessiontimeout = (int)filter_input(INPUT_POST, 'sessiontimeout');
+        $shutdown = (
+            isset($_POST['sessionshutdown']) ?
+            ' checked' :
+            ''
+        );
+        $image = filter_input(INPUT_POST, 'image');
+
+        $images = (new ImageManager())->buildSelectBox(
+            $image
+        );
+
+        $labelClass = 'col-sm-3 col-form-label';
+
+        $fields = [
+            self::makeLabel(
+                $labelClass,
+                'sessionname',
+                _('Session Name')
+            ) => self::makeInput(
+                'form-control sessionname-input',
+                'sessionname',
+                _('Session Name'),
+                'text',
+                'sessionname',
+                $sessionname,
+                true
+            ),
+            self::makeLabel(
+                $labelClass,
+                'sessioncount',
+                _('Client Count')
+            ) => self::makeInput(
+                'form-control sessioncount-input',
+                'sessioncount',
+                '0',
+                'number',
+                'sessioncount',
+                $sessioncount
+            ),
+            self::makeLabel(
+                $labelClass,
+                'sessiontimeout',
+                _('Session Timeout')
+                . '<br/>('
+                . _('minutes')
+                . ')'
+            ) => self::makeInput(
+                'form-control sessiontimeout-input',
+                'sessiontimeout',
+                '0',
+                'number',
+                'sessiontimeout',
+                $sessiontimeout
+            ),
+            self::makeLabel(
+                $labelClass,
+                'image',
+                _('Session Image')
+            ) => $images,
+            self::makeLabel(
+                $labelClass,
+                'shutdown',
+                _('Session Shutdown')
+            ) => self::makeInput(
+                'form-control sessionshutdown-input',
+                'sessionshutdown',
+                '',
+                'checkbox',
+                'shutdown',
+                '',
+                false,
+                false,
+                -1,
+                -1,
+                $shutdown
+            )
+        ];
+        self::$HookManager
+            ->processEvent(
+                'IMAGE_MULTICAST_SESSION_FIELDS',
+                ['fields' => &$fields]
+            );
+
+        $rendered = self::formFields($fields);
+        unset($fields);
+
+        ob_start();
+        // The Create new form.
+        echo self::makeFormTag(
+            '',
+            'session-create-form',
+            self::makeTabUpdateURL(
+                'session-create'
+            ),
+            'post',
+            'application/x-www-form-urlencoded',
+            true
+        );
+        echo $rendered;
+        echo '</form>';
+        return ob_get_clean();
+    }
+    /**
+     * What architecture every IMAGE is, plus the deploys that cannot work.
+     *
+     * Three things, in the order an admin needs them: which architectures
+     * this server knows about and which side of a deploy each may be picked
+     * on, any host assigned an image it cannot run, and every image with the
+     * architecture it was captured for.
+     *
+     * It does NOT inventory hosts. It used to, and that table repeated Host
+     * Management's own list, which carries an Architecture column of its own
+     * -- the only host rows worth showing here are the mismatches, so those
+     * are the only ones it shows, and only when there are some.
+     *
+     * A mismatch still has to be found from this side, though. A per-image
+     * tab cannot show which machines an image is pointed at, and a per-host
+     * tab cannot show whether the image assigned to it is one it could run,
+     * which is how an x86 image gets assigned to an ARM host and stays that
+     * way until somebody deploys.
+     *
+     * Server-rendered rather than a DataTables endpoint: this is a report
+     * read occasionally, not a grid that needs paging and sorting, and two
+     * joined queries answer it outright with no per-row lookups.
+     *
+     * Compatibility is decided by Architecture::canRun(), never re-implemented
+     * here in SQL. It is the same call Host::createImagePackage() refuses on,
+     * so what this page flags and what a deploy rejects cannot drift apart.
+     *
+     * @return void
+     */
+    public function architectures()
+    {
+        $this->title = _('Architectures');
+
+        // Refuse to render against a database that has not been migrated.
+        //
+        // Not hypothetical: this page was reachable on a live 1.6 server
+        // sitting at schema version 368 while FOG_SCHEMA still said 368, so
+        // the updater never offered steps 369/370. The queries below then
+        // failed with 1054 Unknown column, PDODB swallowed the exception and
+        // returned false, and the tables rendered one blank row each -- which
+        // looks like "no data" rather than "broken", and is the worst of both.
+        //
+        // tableColumns() returns [] when it cannot read the table at all, and
+        // its contract is that empty means "don't know", so only a populated
+        // list missing the column counts as proof of an unmigrated database.
+        $hostCols = DatabaseManager::tableColumns('hosts');
+        $imageCols = DatabaseManager::tableColumns('images');
+        if ((count($hostCols) && !in_array('hostarchid', $hostCols))
+            || (count($imageCols) && !in_array('imagearchid', $imageCols))
+        ) {
+            echo '<div class="alert alert-warning">';
+            echo '<strong>' . _('Database update required.') . '</strong> ';
+            echo _('The architecture columns do not exist yet. Run the Database Schema Installer / Updater, then reload this page.');
+            echo '</div>';
+            return;
+        }
+
+        // Hosts are read for ONE purpose here: to find the ones assigned an
+        // image they cannot run. This page does not inventory hosts -- Host
+        // Management already lists every host with its architecture -- so the
+        // only host rows that reach the page are the exceptions.
+        //
+        // INNER JOIN on `images`, because a host with no image has nothing to
+        // mismatch against. The two `architectures` joins stay LEFT: an
+        // unrecorded architecture on either side is ordinary on an upgraded
+        // server, and canRun() treats it as compatible rather than as a fault,
+        // so those rows must reach the filter to be dismissed by it.
+        $rows = self::$DB->query(
+            "SELECT `hosts`.`hostID` AS `id`, `hosts`.`hostName` AS `host`, "
+            . "`ha`.`archName` AS `hostArch`, "
+            . "`images`.`imageName` AS `image`, "
+            . "`ia`.`archName` AS `imageArch` "
+            . "FROM `hosts` "
+            . "INNER JOIN `images` "
+            . "ON `hosts`.`hostImage` = `images`.`imageID` "
+            . "LEFT OUTER JOIN `architectures` `ha` "
+            . "ON `ha`.`archID` = `hosts`.`hostArchID` "
+            . "LEFT OUTER JOIN `architectures` `ia` "
+            . "ON `ia`.`archID` = `images`.`imageArchID` "
+            . "ORDER BY `hosts`.`hostName`"
+        )->fetch(\PDO::FETCH_ASSOC, 'fetch_all')->get();
+        $rows = is_array($rows) ? $rows : [];
+
+        $images = self::$DB->query(
+            "SELECT `images`.`imageID` AS `id`, "
+            . "`images`.`imageName` AS `image`, "
+            . "`ia`.`archName` AS `imageArch`, "
+            . "`images`.`imageSectorSize` AS `sectorsize`, "
+            . "`images`.`imageDateTime` AS `captured`, "
+            . "COUNT(`hosts`.`hostID`) AS `assigned` "
+            . "FROM `images` "
+            . "LEFT OUTER JOIN `hosts` "
+            . "ON `hosts`.`hostImage` = `images`.`imageID` "
+            . "LEFT OUTER JOIN `architectures` `ia` "
+            . "ON `ia`.`archID` = `images`.`imageArchID` "
+            . "GROUP BY `images`.`imageID`, `images`.`imageName`, "
+            . "`ia`.`archName`, `images`.`imageSectorSize`, "
+            . "`images`.`imageDateTime` "
+            . "ORDER BY `images`.`imageName`"
+        )->fetch(\PDO::FETCH_ASSOC, 'fetch_all')->get();
+        $images = is_array($images) ? $images : [];
+
+        // Counted in PHP off the same rows the tables render, so the summary
+        // and the detail cannot disagree.
+        //
+        // The per-architecture tiles count IMAGES, not hosts: this page is
+        // about what the server holds and what it can be deployed to, and the
+        // host side of that question is answered by Host Management's own
+        // list, which carries an Architecture column.
+        $byArch = [];
+        $unknownImages = 0;
+        foreach ($images as $img) {
+            $imageArch = Architecture::normalizeName($img['imageArch'] ?? '');
+            if ('' === $imageArch) {
+                $unknownImages++;
+                continue;
+            }
+            if (!isset($byArch[$imageArch])) {
+                $byArch[$imageArch] = 0;
+            }
+            $byArch[$imageArch]++;
+        }
+        ksort($byArch);
+
+        $mismatched = [];
+        foreach ($rows as $row) {
+            if (!Architecture::canRun($row['imageArch'] ?? '', $row['hostArch'] ?? '')) {
+                $mismatched[] = $row;
+            }
+        }
+
+        // --- summary ---------------------------------------------------
+        echo '<div class="row">';
+        foreach ($byArch as $arch => $count) {
+            $this->_archStat($count, sprintf(_('%s images'), $arch), false);
+        }
+        $this->_archStat($unknownImages, _('architecture not recorded'), false);
+        $this->_archStat(count($mismatched), _('mismatched'), count($mismatched) > 0);
+        echo '</div>';
+
+        // --- mismatches ------------------------------------------------
+        // An exception list, not a host inventory: only the hosts whose
+        // assigned image cannot run on them, and nothing at all when there
+        // are none. The full host-by-host table this replaced repeated Host
+        // Management's own list, which already carries an Architecture
+        // column, so the only rows it added were these.
+        //
+        // Server-rendered and NOT a DataTable. It is short by construction --
+        // an install with enough of these to need paging has a bigger problem
+        // than pagination -- and every row is one the admin is meant to read
+        // rather than search.
+        if (count($mismatched) > 0) {
+            echo '<div class="card card-danger card-outline">';
+            echo '<div class="card-header"><h4 class="card-title">';
+            printf(
+                _('%d host(s) are assigned an image they cannot run'),
+                count($mismatched)
+            );
+            echo '</h4><br/>';
+            echo _('FOG will refuse these deploy tasks. Assign an image built for the same architecture, or capture one.');
+            echo '</div>';
+            echo '<div class="card-body table-responsive">';
+            echo '<table class="table table-hover"><thead><tr>';
+            echo '<th>' . _('Host') . '</th>';
+            echo '<th>' . _('Architecture') . '</th>';
+            echo '<th>' . _('Assigned image') . '</th>';
+            echo '<th>' . _('Image architecture') . '</th>';
+            echo '</tr></thead><tbody>';
+            foreach ($mismatched as $row) {
+                echo '<tr class="table-danger">';
+                echo '<td>' . htmlentities($row['host'], ENT_QUOTES, 'utf-8') . '</td>';
+                echo '<td>'
+                    . $this->_archCell(
+                        Architecture::normalizeName($row['hostArch'] ?? ''),
+                        _('Not yet seen')
+                    )
+                    . '</td>';
+                echo '<td>' . htmlentities($row['image'], ENT_QUOTES, 'utf-8') . '</td>';
+                echo '<td>'
+                    . $this->_archCell(
+                        Architecture::normalizeName($row['imageArch'] ?? ''),
+                        _('Not recorded')
+                    )
+                    . '</td>';
+                echo '</tr>';
+            }
+            echo '</tbody></table></div></div>';
+        }
+
+        // --- the architectures themselves ------------------------------
+        // Where `archIsAccess` is actually set. Same shape as
+        // taskTypes.ttIsAccess, which the Task Type Edit plugin exposes on
+        // each task type's own form; there is no architecture management node
+        // to hang a form off, and adding one to carry three rows would be a
+        // node, a menu entry, a list grid and a permission entry for a table
+        // nobody adds to. It lives here instead, on the page that already
+        // exists to answer "what architectures does this server know about".
+        //
+        // Name is not editable. It is not a label -- IpxeBootMenu matches the
+        // string iPXE reports against it, and Architecture::normalizeName()
+        // folds FOS's spellings onto it -- so renaming a row would silently
+        // stop hosts from ever matching it again. Adding and removing rows is
+        // out for the same reason: an architecture FOG cannot boot or capture
+        // is not made real by a row saying so.
+        $Archs = Route::getList('architecture', false, 'AND', 'name');
+        echo self::makeFormTag(
+            '',
+            'architectures-form',
+            '../management/index.php?node=image&sub=architectures',
+            'post',
+            'application/x-www-form-urlencoded',
+            true
+        );
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header"><h4 class="card-title">';
+        echo _('Architectures');
+        echo '</h4><br/>';
+        echo _('Which side of a deploy each architecture may be picked on. An architecture set to Hosts only is not offered on an image, and one set to Images only is not offered on a host. This never affects what a host reports at boot or what a capture records -- only what a person may choose.');
+        echo '</div>';
+        echo '<div class="card-body table-responsive">';
+        // NOT a DataTable, unlike the two report tables below, and it must not
+        // become one: every row here is a pair of form inputs, and DataTables
+        // removes the rows it has paged away from the DOM -- so anything past
+        // page one would silently stop being submitted. Three rows need no
+        // paging anyway.
+        echo '<table class="table table-hover"><thead><tr>';
+        echo '<th>' . _('Architecture') . '</th>';
+        echo '<th>' . _('Description') . '</th>';
+        echo '<th>' . _('Selectable on') . '</th>';
+        echo '</tr></thead><tbody>';
+        $accessLabels = [
+            'both' => _('Hosts and images'),
+            'host' => _('Hosts only'),
+            'image' => _('Images only')
+        ];
+        foreach ((array)$Archs as $Arch) {
+            $aid = (int)$Arch->id;
+            echo '<tr>';
+            echo '<td><code>'
+                . htmlentities((string)$Arch->name, ENT_QUOTES, 'utf-8')
+                . '</code></td>';
+            echo '<td><input type="text" class="form-control" name="description['
+                . $aid
+                . ']" value="'
+                . htmlentities((string)$Arch->description, ENT_QUOTES, 'utf-8')
+                . '"/></td>';
+            echo '<td><select class="form-control" name="access[' . $aid . ']">';
+            foreach ($accessLabels as $value => $label) {
+                echo '<option value="' . $value . '"'
+                    . ($value === (string)$Arch->access ? ' selected' : '')
+                    . '>'
+                    . htmlentities($label, ENT_QUOTES, 'utf-8')
+                    . '</option>';
+            }
+            echo '</select></td>';
+            echo '</tr>';
+        }
+        echo '</tbody></table>';
+        echo self::makeButton(
+            'architectures-send',
+            _('Update'),
+            'btn btn-primary float-end'
+        );
+        echo '</div></div>';
+        echo '</form>';
+
+        // --- images ----------------------------------------------------
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header"><h4 class="card-title">';
+        echo _('Images');
+        echo '</h4></div>';
+        echo '<div class="card-body table-responsive">';
+        echo '<table id="architectures-images" class="table table-hover">';
+        echo '<thead><tr>';
+        echo '<th>' . _('Image') . '</th>';
+        echo '<th>' . _('Architecture') . '</th>';
+        echo '<th>' . _('Sector Size') . '</th>';
+        echo '<th>' . _('Captured') . '</th>';
+        echo '<th>' . _('Hosts assigned') . '</th>';
+        echo '</tr></thead><tbody>';
+        foreach ($images as $img) {
+            $arch = Architecture::normalizeName($img['imageArch'] ?? '');
+            echo '<tr>';
+            echo '<td>' . htmlentities($img['image'], ENT_QUOTES, 'utf-8') . '</td>';
+            echo '<td>' . $this->_archCell($arch, _('Not recorded')) . '</td>';
+            // Sector size is not compared against anything here: the server
+            // never learns a host disk's sector size, so unlike architecture
+            // there is no mismatch to flag. FOS does that check at deploy.
+            echo '<td>'
+                . $this->_archCell(
+                    Image::sectorSizeLabel($img['sectorsize'] ?? 0),
+                    _('Not recorded')
+                )
+                . '</td>';
+            echo '<td>' . htmlentities((string)$img['captured'], ENT_QUOTES, 'utf-8') . '</td>';
+            echo '<td>' . (int)$img['assigned'] . '</td>';
+            echo '</tr>';
+        }
+        echo '</tbody></table></div></div>';
+    }
+    /**
+     * Saves the per-architecture flags from the Architectures page.
+     *
+     * Only `access` and `description` are writable. The name is the string
+     * IpxeBootMenu matches an iPXE report against, so renaming a row would stop
+     * hosts matching it with no error anywhere; rows cannot be added or
+     * removed here for the same reason. See architectures().
+     *
+     * @return void
+     */
+    public function architecturesPost()
+    {
+        self::checkAuthAndCSRF();
+        $access = (array)filter_input(
+            INPUT_POST,
+            'access',
+            FILTER_DEFAULT,
+            FILTER_REQUIRE_ARRAY
+        );
+        $descriptions = (array)filter_input(
+            INPUT_POST,
+            'description',
+            FILTER_DEFAULT,
+            FILTER_REQUIRE_ARRAY
+        );
+        $valid = ['both', 'host', 'image'];
+        $saved = 0;
+        foreach ($access as $id => $value) {
+            $id = (int)$id;
+            // A value outside the enum is skipped rather than clamped to a
+            // default: MySQL stores an unknown enum member as '' with only a
+            // warning, and '' matches neither side of the pickable() query,
+            // so a typo'd POST would quietly remove an architecture from both
+            // pickers with nothing on screen to say why.
+            if ($id < 1 || !in_array($value, $valid, true)) {
+                continue;
+            }
+            $Arch = new Architecture($id);
+            if (!$Arch->isValid()) {
+                continue;
+            }
+            $Arch->set('access', $value);
+            if (array_key_exists($id, $descriptions)) {
+                $Arch->set('description', trim((string)$descriptions[$id]));
+            }
+            $Arch->save();
+            $saved++;
+        }
+        self::setMessage(
+            sprintf(_('%d architecture(s) updated.'), $saved),
+            _('Architectures'),
+            'success'
+        );
+        self::redirect('../management/index.php?node=image&sub=architectures');
+    }
+    /**
+     * One summary tile on the architectures page.
+     *
+     * @param int    $value the number
+     * @param string $label what it counts
+     * @param bool   $warn  render it as a problem
+     *
+     * @return void
+     */
+    private function _archStat($value, $label, $warn)
+    {
+        // A card, not AdminLTE's `small-box`. small-box is built for a
+        // saturated background with white text forced on top of it, so
+        // `bg-light` -- the only neutral in that family -- paints a near-white
+        // box that the dark theme then writes its light text onto, and the
+        // number is invisible. Nothing else in FOG used small-box, so there
+        // was no house tile to inherit a fix from.
+        //
+        // The card idiom below is the one the Images and Hosts cards on this
+        // same page already use. The theme styles cards in both modes, so this
+        // needs no color of its own and cannot drift from the rest of the
+        // page. Only the warning tile takes a color, and it takes it from
+        // card-danger, which forces its own contrast.
+        echo '<div class="col-sm-6 col-md-3">';
+        echo '<div class="card '
+            . ($warn && $value > 0 ? 'card-danger' : 'card-primary')
+            . ' card-outline">';
+        echo '<div class="card-body text-center">';
+        echo '<h3 class="mb-0">' . (int)$value . '</h3>';
+        echo '<p class="mb-0 text-muted">'
+            . htmlentities($label, ENT_QUOTES, 'utf-8')
+            . '</p>';
+        echo '</div></div></div>';
+    }
+    /**
+     * An architecture table cell.
+     *
+     * Unknown is spelled out rather than left blank on purpose: an empty cell
+     * reads as x86 to anyone scanning a list, which is the exact assumption
+     * these columns exist to stop.
+     *
+     * @param string $arch    the normalized architecture, '' when unknown
+     * @param string $unknown what to say when it is unknown
+     *
+     * @return string
+     */
+    private function _archCell($arch, $unknown)
+    {
+        if ('' === $arch) {
+            return '<span class="text-muted">'
+                . htmlentities($unknown, ENT_QUOTES, 'utf-8')
+                . '</span>';
+        }
+
+        return '<code>' . htmlentities($arch, ENT_QUOTES, 'utf-8') . '</code>';
+    }
+    /**
+     * Presents the form to created named multicast
+     * sessions.
+     *
+     * @return void
+     */
+    public function multicast()
+    {
+        $this->title = _('Multicast');
+
+        // This is for the actual current tasks.
+        $this->headerData = [
+            _('Session Name'),
+            _('Image Name'),
+            _('Client Count'),
+            _('Progress')
+        ];
+        $this->attributes = [
+            [],
+            [],
+            ['width' => 5],
+            []
+        ];
+
+        echo '<!-- Create New Multicast Session -->';
+        echo '<div id="multicastsessions">';
+
+        // The Current running tasks.
+        $props = ' method="post" action="'
+            . self::makeTabUpdateURL(
+                'session-cancel'
+            )
+            . '" ';
+
+        $buttons = self::makeButton(
+            'session-create',
+            _('Create'),
+            'btn btn-primary float-end'
+        );
+
+        $buttons .= self::makeButton(
+            'session-cancel',
+            _('Cancel Selected'),
+            'btn btn-danger float-start',
+            $props
+        );
+        // One self-relabeling toggle, not a pause/resume pair -- pausing the
+        // auto-refresh destroys nothing so it never belonged on the left with
+        // Cancel Selected, and only ever one of the two was pressable. Create
+        // holds primary as the rightmost of this cluster, so the toggle is
+        // secondary; bare float-end siblings in this block footer land
+        // first-emitted-rightmost, hence Create is emitted before it.
+        $buttons .= self::makeReloadToggle(
+            'session-reload-toggle',
+            'btn btn-secondary float-end'
+        );
+
+        $modalBtns = self::makeButton(
+            'cancelModalBtn',
+            _('Cancel'),
+            'btn btn-outline-secondary float-start',
+            'data-bs-dismiss="modal"'
+        );
+        $modalBtns .= self::makeButton(
+            'confirmModalBtn',
+            _('Confirm'),
+            'btn btn-outline-secondary float-end'
+        );
+
+        $modalCreateBtns = self::makeButton(
+            'createCancelModalBtn',
+            _('Cancel'),
+            'btn btn-outline-secondary float-start',
+            'data-bs-dismiss="modal"'
+        );
+        $modalCreateBtns .= self::makeButton(
+            'createConfirmModalBtn',
+            _('Create'),
+            'btn btn-outline-secondary float-end',
+            ' method="post" action="'
+            . self::makeTabUpdateURL(
+                'session-create'
+            )
+            . '" '
+        );
+
+        $buttons .= self::makeModal(
+            'cancelModal',
+            _('Cancel Selected Tasks'),
+            _('Cancel the selected tasks.'),
+            $modalBtns,
+            '',
+            'danger'
+        );
+        $buttons .= self::makeModal(
+            'createModal',
+            _('Create new Session Task'),
+            $this->sessionCreateModal(),
+            $modalCreateBtns,
+            '',
+            'success'
+        );
+
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">';
+        echo _('Multicast Sessions');
+        echo '</h4>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        $this->render(12, 'multicast-sessions-table', $buttons);
+        echo '</div>';
+        echo '</div>';
+
+        echo '</div>';
+    }
+    /**
+     * Create new session.
+     *
+     * @return MulticastSession
+     */
+    public function sessionCreate()
+    {
+        $sessionname = trim(
+            (string)filter_input(INPUT_POST, 'sessionname')
+        );
+        $image = (int)trim(
+            (string)filter_input(INPUT_POST, 'image')
+        );
+        // The form asks for minutes. maxwait is seconds to every reader:
+        // udp-sender --max-wait and isJoinable()'s join window. Stored raw,
+        // a 10-minute session closed its join after 10 seconds. Forum
+        // topic 18323.
+        $sessiontimeout = 60 * (int)trim(
+            (string)filter_input(INPUT_POST, 'sessiontimeout')
+        );
+        $sessioncount = (int)trim(
+            (string)filter_input(INPUT_POST, 'sessioncount')
+        );
+        $sessionshutdown = (int)isset($_POST['sessionshutdown']);
+        // A session is a multicast deploy, so it needs that task type.
+        Authorization::assertTaskType(TaskType::MULTICAST, 'image', $image);
+        if (!$image) {
+            throw new \Exception(_('Please choose an image'));
+        }
+        $Image = new Image($image);
+        if (!$Image->isValid()) {
+            throw new \Exception(
+                _('Please select a valid image')
+            );
+        }
+        if ((new MulticastSessionManager())->exists($sessionname)) {
+            throw new \Exception(_('Session with that name already exists!'));
+        }
+        if ($sessioncount < 1) {
+            $sessioncount = Route::getCount('host');
+        }
+        if (!$sessiontimeout) {
+            $sessiontimeout = self::getSetting('FOG_UDPCAST_MAXWAIT') * 60;
+        }
+        MulticastSession::assertCapacity();
+        $StorageGroup = $Image->getStorageGroup();
+        $StorageNode = $StorageGroup->getMasterStorageNode();
+        return (new MulticastSession())
+            ->set('name', $sessionname)
+            ->set('port', MulticastSession::allocatePort())
+            ->set('image', $Image->get('id'))
+            // QUEUED, and never NULL or 0. Same reason as
+            // Group::createImagePackage()'s session: the daemon selects on
+            // `stateID IN getQueuedStates()`, and the NULL schema step 386
+            // introduced matches no IN list, so nothing ever started the
+            // sender. Forum topic 18238.
+            ->set('stateID', self::getQueuedState())
+            ->set('sessclients', $sessioncount)
+            ->set('isDD', $Image->get('imageTypeID'))
+            ->set('starttime', self::storageNow())
+            ->set('interface', $StorageNode->get('interface'))
+            ->set('logpath', $Image->get('path'))
+            ->set('storagegroupID', $StorageGroup->get('id'))
+            ->set('clients', -2)
+            ->set('maxwait', $sessiontimeout)
+            ->set('shutdown', $sessionshutdown);
+    }
+    /**
+     * Cancels the selected/passed sessions.
+     *
+     * @return void
+     */
+    public function sessionCancel()
+    {
+        header('Content-type: application/json');
+        self::$HookManager->processEvent(
+            'IMAGE_MULTICAST_TASK_CANCEL'
+        );
+        if (isset($_POST['cancelconfirm'])) {
+            $tasks = filter_input_array(
+                INPUT_POST,
+                [
+                    'tasks' => [
+                        'flags' => FILTER_REQUIRE_ARRAY
+                    ]
+                ]
+            );
+            $tasks = $tasks['tasks'];
+            (new MulticastSessionManager())->cancel(
+                $tasks
+            );
+        }
+    }
+    /**
+     * Submit the mutlicast form.
+     *
+     * @return void
+     */
+    public function multicastPost()
+    {
+        self::checkAuthAndCSRF();
+        header('Content-type: application/json');
+        self::$HookManager->processEvent(
+            'IMAGE_MULTICAST_SESSION_POST'
+        );
+        global $tab;
+
+        $serverFault = false;
+        try {
+            switch ($tab) {
+                case 'session-create':
+                    $msgSuccess = _('Session created!');
+                    $titleSuccess = _('Session Create Success');
+                    $titleFail = _('Session Create Fail');
+
+                    $MulticastSession = $this->sessionCreate();
+                    if (!$MulticastSession->save()) {
+                        $serverFault = true;
+                        throw new \Exception(_('Failed to create Session'));
+                    }
+
+                    // The port was already chosen by
+                    // MulticastSession::allocatePort() above. This used to
+                    // then overwrite FOG_UDPCAST_STARTINGPORT with a fresh
+                    // random port -- a second, independent copy of a rotation
+                    // that allocatePort() was doing as well, clobbering an
+                    // admin-editable setting from two places at once. The
+                    // allocator now picks the lowest free port in a bounded
+                    // window and the setting is left alone as the base of it.
+                    break;
+                case 'session-cancel':
+                    $this->sessionCancel();
+                    $msgSuccess = _('Sessions canceled!');
+                    $titleSuccess = _('Session Cancel Success');
+                    $titleFail = _('Session Cancel Fail');
+            }
+            $msg = json_encode(
+                [
+                    'msg' => $msgSuccess,
+                    'title' => $titleSuccess
+                ]
+            );
+            $code = 201;
+            $hook = 'IMAGE_MULTICAST_SESSION_SUCCESS';
+        } catch (\Exception $e) {
+            $code = ($serverFault ? 500 : 400);
+            $hook = 'IMAGE_MULTICAST_SESSION_FAIL';
+            $msg = json_encode(
+                [
+                    'error' => $e->getMessage(),
+                    'title' => $titleFail
+                ]
+            );
+        }
+        $this->jsonSend($code, $msg);
+    }
+    /**
+     * Presents the storage groups list table.
+     *
+     * @return void
+     */
+    public function getStoragegroupsList()
+    {
+        $join = [
+            'LEFT OUTER JOIN `imageGroupAssoc` ON '
+            . "`nfsGroups`.`ngID` = `imageGroupAssoc`.`igaStorageGroupID` "
+            . "AND `imageGroupAssoc`.`igaImageID` = '" . $this->obj->get('id') . "'"
+        ];
+        $columns[] = [
+            'db' => 'igaStoragegroupID',
+            'dt' => 'origID'
+        ];
+        $columns[] = [
+            'db' => 'igaPrimary',
+            'dt' => 'primary'
+        ];
+        $columns[] = [
+            'db' => 'imageAssoc',
+            'dt' => 'association',
+            'removeFromQuery' => true
+        ];
+        return $this->obj->getItemsList(
+            'storagegroup',
+            'imageassociation',
+            $join,
+            '',
+            $columns
+        );
+    }
+    /**
+     * Image -> host list
+     *
+     * @return void
+     */
+    public function getHostsList()
+    {
+        return $this->assocItemsList(
+            'host',
+            'image',
+            'images',
+            '`images`.`imageID`',
+            '`hosts`.`hostImage`',
+            '`hosts`.`hostImage`',
+            [
+                [
+                    'db' => 'imageAssoc',
+                    'dt' => 'association',
+                    'removeFromQuery' => true
+                ]
+            ]
+        );
+    }
+    /**
+     * Get the current active tasks.
+     *
+     * @return void
+     */
+    public function getSessionsList()
+    {
+        header('Content-type: application/json');
+
+        $queued = self::fastmerge(
+            (array)self::getProgressState(),
+            (array)self::getQueuedStates()
+        );
+        $queuedStates = implode(',', $queued);
+
+        $join = [
+            'LEFT OUTER JOIN `taskStates` ON '
+            . '`multicastSessions`.`msState` = `taskStates`.`tsID` '
+            . " AND `multicastSessions`.`msState` IN ($queuedStates)",
+            'INNER JOIN `images` ON '
+            . '`multicastSessions`.`msImage` = `images`.`imageID`'
+            . " AND `multicastSessions`.`msImage` = '"
+            . $this->obj->get('id')
+            . "'"
+        ];
+
+        // The multicast sessions datatable renders the image link from
+        // row.imageid / row.imagename, which come from the joined images
+        // table -- surface them as extra columns (the primary manager only
+        // exposes the numeric msImage id).
+        $columns = [
+            [
+                'db' => 'imageID',
+                'dt' => 'imageid'
+            ],
+            [
+                'db' => 'imageName',
+                'dt' => 'imagename'
+            ]
+        ];
+
+        return $this->obj->getItemsList(
+            'multicastsession',
+            '',
+            $join,
+            '',
+            $columns
+        );
+    }
+    /**
+     * Gets the storage group selector for setting primary storage groups.
+     *
+     * @return string
+     */
+    public function getImagePrimaryStoragegroups()
+    {
+        header('Content-type: application/json');
+        parse_str(
+            file_get_contents('php://input'),
+            $pass_vars
+        );
+        $storagegroupsAssigned = Route::getIds(
+            'imageassociation',
+            ['imageID' => $this->obj->get('id')],
+            'storagegroupID'
+        );
+        if (!count($storagegroupsAssigned ?: [])) {
+            $this->jsonSend(HTTPResponseCodes::HTTP_SUCCESS, json_encode(
+                [
+                    'content' => _('No storagegroups assigned to this image'),
+                    'disablebtn' => true
+                ]
+            ));
+        }
+        // getNames(): names() answers with its rows under a `data`
+        // envelope, and this wants the rows.
+        $storagegroupNames = Route::getNames(
+            'storagegroup',
+            ['id' => $storagegroupsAssigned]
+        );
+        foreach ($storagegroupNames as &$storagegroup) {
+            $storagegroups[$storagegroup->id] = $storagegroup->name;
+            unset($storagegroup);
+        }
+        unset($storagegroupNames);
+        $primarystoragegroup = Route::getIds(
+            'imageassociation',
+            [
+                'imageID' => $this->obj->get('id'),
+                'primary' => '1'
+            ],
+            'storagegroupID'
+        );
+        $primarystoragegroup = array_shift($primarystoragegroup);
+        $storagegroupSelector = self::selectForm(
+            'storagegroup',
+            $storagegroups,
+            $primarystoragegroup,
+            true,
+            '',
+            true
+        );
+        $this->jsonSend(HTTPResponseCodes::HTTP_SUCCESS, json_encode(
+            [
+                'content' => $storagegroupSelector,
+                'disablebtn' => false
+            ]
+        ));
+    }
+    /**
+     * How many images the Overview's list shows for one search.
+     *
+     * @var int
+     */
+    const OVERVIEW_IMAGE_ROWS = 200;
+    /**
+     * Images -> Overview (#2399): the images on the left, one image's
+     * summary on the right. The shape of Groups -> Overview (#2379).
+     *
+     * The page needs image.view, as List All Images does:
+     * Authorization::_subToAction() maps a GET of 'overview',
+     * 'overviewPane' and every 'get*' sub to view. With ?id=N the page opens
+     * with image N selected. Images are not site-scoped; the host counts are.
+     *
+     * @return void
+     */
+    public function overview()
+    {
+        if (false === self::$showhtml) {
+            return;
+        }
+        $this->title = _('Images Overview');
+        $selected = isset($this->obj) && $this->obj->isValid()
+            ? (int)$this->obj->get('id')
+            : 0;
+        // The shell is shared with the other Overview pages; the selected
+        // image's summary is fetched from overviewPane().
+        echo self::renderOverviewShell(
+            [
+                'slug' => 'images',
+                'node' => 'image',
+                'listSub' => 'getOverviewImages',
+                'itemsKey' => 'images',
+                'badgeKey' => 'hosts',
+                'selected' => $selected,
+                'listTitle' => _('Images'),
+                'searchLabel' => _('Search images'),
+                'emptyText' => _('Select an image to see its summary.'),
+                'i18n' => [
+                    'noItems' => _('No image matches.'),
+                    'more' => _('Showing the first %d images. Search to narrow the list.'),
+                    'loadFail' => _('Unable to load this image.')
+                ]
+            ]
+        );
+    }
+    /**
+     * One image's summary, as an HTML fragment for the Overview page.
+     *
+     * The markup ships with empty placeholders. fog.image.overview.js fills
+     * it from getOverview() every 10 seconds.
+     *
+     * @return void
+     */
+    public function overviewPane()
+    {
+        if (!isset($this->obj) || !$this->obj->isValid()) {
+            return;
+        }
+        $imageID = (int)$this->obj->get('id');
+        // Text for the script, so it is translated here and not in JS.
+        $i18n = [
+            'noNodes' => _('No storage group is assigned to this image.'),
+            'noActivity' => sprintf(
+                _('No imaging run in the last %d days.'),
+                self::OVERVIEW_CHART_DAYS
+            ),
+            'noRun' => _('None in the last year'),
+            'master' => _('Master node'),
+            'replica' => _('Replica node'),
+            'enabled' => _('Enabled'),
+            'disabled' => _('Disabled'),
+            'replicateOn' => _('Replicated to the other nodes of the group.'),
+            'replicateOff' => _('Not replicated: Replicate is off for this image.'),
+            'primary' => _('Primary')
+        ];
+        echo '<h3 class="h5 mb-3">';
+        echo '<a href="?node=image&sub=edit&id=' . $imageID . '">'
+            . \Initiator::e((string)$this->obj->get('name')) . '</a>';
+        echo '</h3>';
+        echo '<div id="image-overview-card" data-image-id="' . $imageID
+            . '" data-i18n="' . \Initiator::e((string)json_encode($i18n)) . '">';
+        // 1. Stat tiles. Initial value is a dash; the script fills them in.
+        echo self::renderStatTiles(
+            [
+                [
+                    'id' => 'image-overview-tile-hosts',
+                    'value' => '—',
+                    'label' => _('Hosts Assigned')
+                ],
+                [
+                    'id' => 'image-overview-tile-capture',
+                    'value' => '—',
+                    'label' => _('Last Capture')
+                ],
+                [
+                    'id' => 'image-overview-tile-deploy',
+                    'value' => '—',
+                    'label' => _('Last Deploy')
+                ]
+            ],
+            4
+        );
+        // 2. Deploys over time, one bar per day stacked by job kind.
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">'
+            . sprintf(
+                _('Imaging Runs, Last %d Days'),
+                self::OVERVIEW_CHART_DAYS
+            )
+            . '</h4>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        echo '<div id="image-overview-chart" class="d-flex align-items-end" '
+            . 'style="height:120px;"></div>';
+        echo '<p class="small mb-0 mt-2" id="image-overview-legend"></p>';
+        echo '</div>';
+        echo '</div>';
+        // 3. Size and replication, per storage node.
+        echo '<div class="card card-primary card-outline">';
+        echo '<div class="card-header">';
+        echo '<h4 class="card-title">' . _('Storage') . '</h4>';
+        echo '</div>';
+        echo '<div class="card-body">';
+        echo '<p class="mb-2" id="image-overview-replicate"></p>';
+        echo '<table id="image-overview-nodes" '
+            . 'class="table table-sm table-striped mb-0">';
+        echo '<thead><tr>';
+        foreach (
+            [
+                _('Storage Group'),
+                _('Storage Node'),
+                _('Role'),
+                _('Status'),
+                _('Size'),
+                _('Integrity')
+            ] as $heading
+        ) {
+            echo '<th>' . \Initiator::e($heading) . '</th>';
+        }
+        echo '</tr></thead><tbody></tbody></table>';
+        echo '<p class="form-text mb-0">'
+            . _('FOG stores one size per image, measured on the master node. It does not record what each node holds.')
+            . '</p>';
+        echo '</div>';
+        // The same request as the Verify Image button of the Integrity tab:
+        // every node of the image checks it again. fog.image.overview.js
+        // binds the click; the Content Security Policy refuses an inline
+        // handler.
+        if (Authorization::can('image.edit')) {
+            echo '<div class="card-footer">';
+            echo self::makeButton(
+                'image-overview-verify',
+                _('Verify Image'),
+                'btn btn-primary float-end',
+                'type="button"'
+            );
+            echo '</div>';
+        }
+        echo '</div>';
+        echo '<p class="form-text">' . _('Refreshes every 10 seconds.') . '</p>';
+        echo '</div>';
+    }
+    /**
+     * The image list for the Overview page, as JSON.
+     *
+     * @return void
+     */
+    public function getOverviewImages()
+    {
+        header('Content-type: application/json');
+        $this->jsonSend(
+            HTTPResponseCodes::HTTP_SUCCESS,
+            json_encode(
+                self::overviewImages(
+                    trim((string)self::requestParam('search', '')),
+                    Authorization::scopedObjectWhere('host', '`hosts`.`hostID`')
+                )
+            )
+        );
+    }
+    /**
+     * The images, filtered by name.
+     *
+     * Images are not site-scoped, so the list has no image scope. One query:
+     * the host count is a correlated COUNT, not an Image object per row, and
+     * it counts only the hosts the user's sites reach.
+     *
+     * @param string      $search    Text the name must contain; '' for all.
+     * @param string|null $hostWhere The host scope fragment, or null for none.
+     *
+     * @return array ['images' => [id, name, hosts], 'more' => bool]
+     */
+    public static function overviewImages($search, $hostWhere = null)
+    {
+        $sql = 'SELECT `images`.`imageID` AS `id`, `images`.`imageName` AS `name`, '
+            . '(SELECT COUNT(*) FROM `hosts` '
+            . 'WHERE `hosts`.`hostImage` = `images`.`imageID`'
+            . (null === $hostWhere ? '' : ' AND (' . $hostWhere . ')')
+            . ') AS `hosts` '
+            . 'FROM `images` WHERE 1=1';
+        $binds = [];
+        if ('' !== $search) {
+            // A literal match: % and _ in the search are not wildcards.
+            $sql .= " AND `images`.`imageName` LIKE :search ESCAPE '!'";
+            $binds[':search'] = '%'
+                . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $search)
+                . '%';
+        }
+        $sql .= ' ORDER BY `images`.`imageName` ASC LIMIT '
+            . (self::OVERVIEW_IMAGE_ROWS + 1);
+        $rows = self::$DB->query($sql, [], $binds)
+            ->fetch(\PDO::FETCH_ASSOC, 'fetch_all')->get();
+        // PDODB answers no rows with false, and (array)false is [false].
+        $rows = is_array($rows) ? $rows : [];
+        $out = [];
+        foreach (array_slice($rows, 0, self::OVERVIEW_IMAGE_ROWS) as $row) {
+            $out[] = [
+                'id' => (int)$row['id'],
+                'name' => (string)$row['name'],
+                'hosts' => (int)$row['hosts']
+            ];
+        }
+        return [
+            'images' => $out,
+            'more' => count($rows) > self::OVERVIEW_IMAGE_ROWS
+        ];
+    }
+    /**
+     * How many hosts have this image assigned (hosts.hostImage).
+     *
+     * Pending hosts count: the image's Hosts tab lists them too.
+     *
+     * @param int         $imageID   The image.
+     * @param string|null $hostWhere The host scope fragment, or null for none.
+     *
+     * @return int
+     */
+    public static function overviewAssigned($imageID, $hostWhere = null)
+    {
+        return (int)self::$DB->query(
+            'SELECT COUNT(*) AS `n` FROM `hosts` WHERE `hosts`.`hostImage` = :image'
+            . (null === $hostWhere ? '' : ' AND (' . $hostWhere . ')'),
+            [],
+            [':image' => (int)$imageID]
+        )->fetch()->get('n');
+    }
+    /**
+     * The image's storage groups and their nodes.
+     *
+     * Named columns only: `nfsGroupMembers` carries the node's credentials
+     * in the same row (StorageStats says the same).
+     *
+     * @param int $imageID The image.
+     *
+     * @return array List of [id, name, primary, nodes => [id, name, master,
+     *               enabled]]. A group with no node has an empty list.
+     */
+    public static function overviewNodes($imageID)
+    {
+        $rows = self::$DB->query(
+            'SELECT `nfsGroups`.`ngID` AS `gid`, `nfsGroups`.`ngName` AS `gname`, '
+            . '`imageGroupAssoc`.`igaPrimary` AS `isprimary`, '
+            . '`nfsGroupMembers`.`ngmID` AS `nid`, '
+            . '`nfsGroupMembers`.`ngmMemberName` AS `nname`, '
+            . '`nfsGroupMembers`.`ngmIsMasterNode` AS `master`, '
+            . '`nfsGroupMembers`.`ngmIsEnabled` AS `enabled` '
+            . 'FROM `imageGroupAssoc` '
+            . 'JOIN `nfsGroups` ON `nfsGroups`.`ngID` = '
+            . '`imageGroupAssoc`.`igaStorageGroupID` '
+            . 'LEFT OUTER JOIN `nfsGroupMembers` ON '
+            . '`nfsGroupMembers`.`ngmGroupID` = `nfsGroups`.`ngID` '
+            . 'WHERE `imageGroupAssoc`.`igaImageID` = :image '
+            . 'ORDER BY `imageGroupAssoc`.`igaPrimary` DESC, '
+            . '`nfsGroups`.`ngName` ASC, `nfsGroupMembers`.`ngmIsMasterNode` DESC, '
+            . '`nfsGroupMembers`.`ngmMemberName` ASC',
+            [],
+            [':image' => (int)$imageID]
+        )->fetch(\PDO::FETCH_ASSOC, 'fetch_all')->get();
+        $rows = is_array($rows) ? $rows : [];
+        $groups = [];
+        foreach ($rows as $row) {
+            $gid = (int)$row['gid'];
+            if (!isset($groups[$gid])) {
+                $groups[$gid] = [
+                    'id' => $gid,
+                    'name' => (string)$row['gname'],
+                    'primary' => 1 === (int)$row['isprimary'],
+                    'nodes' => []
+                ];
+            }
+            // The LEFT JOIN gives a group with no node one row of NULLs.
+            if (null !== $row['nid']) {
+                $groups[$gid]['nodes'][] = [
+                    'id' => (int)$row['nid'],
+                    'name' => (string)$row['nname'],
+                    'master' => '1' === (string)$row['master'],
+                    'enabled' => '1' === (string)$row['enabled']
+                ];
+            }
+        }
+        return array_values($groups);
+    }
+    /**
+     * One image's imaging runs: the chart and the last capture and deploy.
+     *
+     * Read off the imaging log through ImagingStats, the dashboard chart's
+     * query narrowed to the image (the name each run recorded). The last
+     * runs look back a year, the widest window ImagingStats reads.
+     *
+     * A scoped user sees only the runs of hosts their sites reach. A run
+     * whose host was deleted (or never registered) has no site, so it is
+     * hidden from them too.
+     *
+     * @param string      $imageName The image's name.
+     * @param int         $imageID   The image's id. A run is the image's by
+     *                               the id it recorded, so a rename keeps its
+     *                               runs (#2402). Required.
+     * @param string|null $hostWhere Authorization::scopedObjectWhere('host',
+     *                               '`taskLog`.`logHostID`'); null is none.
+     *
+     * @return array ['kinds' => [key, label, total, data], 'last' =>
+     *               [capture, deploy]] where data is [[date, count], ...].
+     */
+    public static function overviewActivity(
+        $imageName,
+        $imageID,
+        $hostWhere = null
+    ) {
+        // The chart is the shared one; the last runs look back a year.
+        $kinds = self::overviewImagingKinds($hostWhere, $imageName, $imageID);
+        // The viewer's days, as DashboardPage::get30day() takes them.
+        $end = self::toDisplay('now')->setTime(23, 59, 59);
+        $last = ImagingStats::lastRunsOfImage(
+            $imageName,
+            $imageID,
+            self::toDisplay('now')->setTime(0, 0, 0)->modify(
+                '-' . (ImagingStats::MAX_DAYS - 1) . ' days'
+            ),
+            $end,
+            $hostWhere
+        );
+        foreach ($last as $kind => $when) {
+            $last[$kind] = null === $when
+                ? ''
+                : self::formatTime($when, 'Y-m-d H:i');
+        }
+        return ['kinds' => $kinds, 'last' => $last];
+    }
+    /**
+     * Sends the overview numbers as JSON.
+     *
+     * The get prefix maps to the view permission in Authorization.
+     *
+     * @return void
+     */
+    public function getOverview()
+    {
+        header('Content-type: application/json');
+        $imageID = (int)$this->obj->get('id');
+        // The integrity badge of each node (#2429), from the same derived
+        // state as the Integrity tab. A node with no row is Not Verified.
+        $groups = self::overviewNodes($imageID);
+        $integrity = [];
+        foreach (ImageIntegrity::rows($imageID) as $row) {
+            $integrity[$row['nodeID']] = [
+                'state' => $row['state'],
+                'label' => $row['label'],
+                'color' => ImageIntegrity::STATES[$row['state']]
+            ];
+        }
+        foreach ($groups as &$group) {
+            foreach ($group['nodes'] as &$node) {
+                $node['integrity'] = $integrity[$node['id']] ?? [
+                    'state' => ImageIntegrity::NOT_VERIFIED,
+                    'label' => ImageIntegrity::label(ImageIntegrity::NOT_VERIFIED),
+                    'color' => ImageIntegrity::STATES[ImageIntegrity::NOT_VERIFIED]
+                ];
+                unset($node);
+            }
+            unset($group);
+        }
+        // Only the hosts the user's sites reach: the host count and the runs.
+        $activity = self::overviewActivity(
+            (string)$this->obj->get('name'),
+            $imageID,
+            Authorization::scopedObjectWhere('host', '`taskLog`.`logHostID`')
+        );
+        $this->jsonSend(
+            HTTPResponseCodes::HTTP_SUCCESS,
+            json_encode(
+                [
+                    'hosts' => self::overviewAssigned(
+                        $imageID,
+                        Authorization::scopedObjectWhere('host', '`hosts`.`hostID`')
+                    ),
+                    'lastCapture' => $activity['last']['capture'],
+                    'lastDeploy' => $activity['last']['deploy'],
+                    'kinds' => $activity['kinds'],
+                    'replicate' => (bool)$this->obj->get('toReplicate'),
+                    'size' => self::formatByteSize($this->obj->get('srvsize')),
+                    'groups' => $groups
+                ]
+            )
+        );
+    }
+}

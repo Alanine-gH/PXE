@@ -1,0 +1,27 @@
+#!/usr/bin/php -q
+<?php
+/**
+ * FOGImageSize service to get the size of images in FOG
+ *
+ * PHP version 5
+ *
+ * @category FOGImageSize
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+/**
+ * FOGImageSize service to get the size of images in FOG
+ *
+ * @category FOGImageSize
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+require dirname(realpath(__FILE__)).'/../etc/config.php';
+require dirname(realpath(__FILE__)).'/../lib/service_lib.php';
+service_persist('FOGImageSize');
+\FOG\Base\FOGCore::getClass('ImageSize')->run();

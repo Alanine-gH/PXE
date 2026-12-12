@@ -1,0 +1,3346 @@
+<?php
+/**
+ * Handles the fog linux services
+ *
+ * PHP version 7.4+
+ *
+ * @category FOGService
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\Service;
+
+use FOG\Audit\Audit;
+use FOG\Base\FOGBase;
+use FOG\Db\DatabaseManager;
+use FOG\Db\PDODB;
+use FOG\Items\StorageNode;
+use FOG\Items\SyncPath;
+use FOG\Managers\ImageVerificationManager;
+use FOG\Managers\SyncStateManager;
+use FOG\Router\Route;
+use FOG\Util\DeployPolicy;
+use FOG\Util\ImageIntegrity;
+use FOG\Util\SyncPathRules;
+
+/**
+ * Handles the fog linux services
+ *
+ * @category FOGService
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+abstract class FOGService extends FOGBase
+{
+    /**
+     * Longest a daemon sleeps in one go while waiting for its next pass.
+     *
+     * Bounds how stale a changed $sleeptime can be -- see waitUntilDue(). Five
+     * seconds is well inside the 300 s settings cache the daemons already read
+     * through, so it costs nothing in freshness and takes the idle wake rate
+     * from 10Hz to 0.2Hz.
+     *
+     * Keep it between 1 and roughly 60 if you change it. Below 1 the wait loop
+     * is back to spinning; far above the settings cache the bound stops
+     * meaning anything, because the value it is protecting the freshness of is
+     * itself stale by then.
+     *
+     * @var int
+     */
+    const IDLE_TICK_CAP = 5;
+    /**
+     * The causes startTasking() leaves in $startFailure when it refuses.
+     *
+     * START_FAILED_LOG: the transfer log cannot be given to the account.
+     * START_FAILED_LAUNCH: proc_open() cannot start the command.
+     * START_FAILED_STDIN: the command cannot take its stdin text (#2392).
+     *
+     * @var string
+     */
+    const START_FAILED_LOG = 'log';
+    const START_FAILED_LAUNCH = 'launch';
+    const START_FAILED_STDIN = 'stdin';
+    /**
+     * The path for the log
+     *
+     * @var string
+     */
+    public static $logpath = '';
+    /**
+     * Device (tty) to output to
+     *
+     * @var string
+     */
+    public static $dev = '';
+    /**
+     * The log file name.
+     *
+     * @var string
+     */
+    public static $log = '';
+    /**
+     * Sleep time
+     *
+     * @var int
+     */
+    public static $zzz = '';
+    /**
+     * Fallback sleep, in seconds, when $sleeptime's globalSetting is unset.
+     *
+     * Each daemon entry point used to carry its own literal here -- 60 for
+     * FileDeleter, 3600 for ImageSize, and so on -- inside a copy of the
+     * service loop that lived outside the analyzed tree. The value is a
+     * property of the service, not of the script that starts it, so it sits
+     * beside $sleeptime, which already names that service's globalSetting.
+     *
+     * @var int
+     */
+    public static $sleepdefault = 600;
+    /**
+     * Where the image integrity audit rows go (#2429, ADR 0021).
+     *
+     * Null writes through Audit::record(). A test sets a callable that takes
+     * the row array, so it captures the rows with no database. The daemons
+     * here have no injected $io like NetworkServiceRunner, so this static is
+     * the injection point, in the way ImageVerify::$slotSleeper is for the
+     * sleep.
+     *
+     * @var callable|null
+     */
+    public static $auditSink = null;
+    /**
+     * The once-only audit rows this process has written (_auditImageOnce()).
+     *
+     * Key => true for a row already written. A key ending in '|since' holds
+     * instead the time (an int from time()) the replicator first saw a
+     * source unverified: the nosource row waits one verify pass interval
+     * from it. It lives in the process: a restart of the daemon starts it
+     * empty, and then one more row is written for a condition that is still
+     * true. That is accepted. A table to remember it for ever would cost
+     * more than one repeated row.
+     *
+     * It grows by one entry for each image, node and reason in the life of
+     * the process. _auditForget() clears an entry when its condition ends.
+     * The growth is bounded by the images and nodes the site has, and it is
+     * negligible.
+     *
+     * @var array
+     */
+    protected static $auditOnce = [];
+    /**
+     * Process references
+     *
+     * @var array
+     */
+    public $procRef = [];
+    /**
+     * The log path that names the transfer logs of the running pass.
+     *
+     * Empty means the service log, static::$log. FOGReplicator sets it for a
+     * pass whose descriptor has a transferLog key (#2336).
+     *
+     * @var string
+     */
+    protected $transferLogPath = '';
+    /**
+     * Process pipes
+     *
+     * @var array
+     */
+    public $procPipes = [];
+    /**
+     * Why the last startTasking() returned false (a START_FAILED_* constant)
+     *
+     * @var string
+     */
+    public $startFailure = '';
+    /**
+     * Node IPs we have in the database to check in service startup
+     *
+     * Refreshed by waitInterfaceReady() on every pass, not filled once at
+     * construction -- read loadKnownIps() before treating this as a value
+     * that can be cached.
+     *
+     * @var array
+     */
+    public static $knownips = [];
+    /**
+     * Initializes the FOGService class
+     *
+     * @return void
+     */
+    public function __construct()
+    {
+        parent::__construct();
+        // FOG_LOG_DIR, not the SERVICE_LOG_PATH globalSetting.
+        //
+        // The two were independent and nothing kept them in step. FOG_LOG_DIR
+        // is derived from the installer's base path, and so are $servicelogs
+        // and the /var/log/fog symlink the log viewer reads through -- but the
+        // setting stayed at whatever the schema seeded. Relocating the install
+        // (GH-850) therefore left the daemons writing to /opt/fog/log while
+        // everything else had moved, with nothing reporting it; editing the
+        // setting in the UI produced the same split the other way round.
+        //
+        // The installer now records the setting from $servicelogs
+        // (recordGitUpdateSettings), so it shows where logs go and stays true;
+        // reading it back here would just reintroduce the second source of
+        // truth it exists to document.
+        self::$logpath = rtrim(FOG_LOG_DIR, DS) . DS;
+    }
+    /**
+     * The addresses of every enabled storage node, read fresh.
+     *
+     * Deliberately a method rather than a value cached at construction.
+     * waitInterfaceReady() calls it on every pass so an edit made in the UI
+     * while a daemon is waiting is actually seen -- see the comment there for
+     * why that is the difference between a ten-second wait and a permanent
+     * one.
+     *
+     * @return array
+     */
+    public static function loadKnownIps()
+    {
+        // Canonical, so an IPv6 node row typed as FD00::1 or [fd00::1]
+        // still matches this machine's own address list.
+        return array_map(
+            [self::class, 'canonicalIP'],
+            (array)Route::getIds(
+                'storagenode',
+                ['isEnabled' => 1],
+                'ip'
+            )
+        );
+    }
+    /**
+     * Checks if the node runnning this is indeed the master
+     *
+     * @return array
+     */
+    protected function checkIfNodeMaster()
+    {
+        self::getIPAddress();
+        // Ids and addresses first, full nodes only for the ones that are this
+        // machine. Route::getList() and getItem() serialize a node, and the
+        // serializer reads `online`, which opens a TCP connection to the
+        // node's ssh port. Serializing every enabled master here therefore
+        // probed every master in the estate on every call, and the multicast
+        // loop calls this two or more times a pass: sshd logged "Connection
+        // closed by <this server>" every few seconds (#1806). getIds()
+        // serializes nothing.
+        $MasterIDsFound = Route::getIds(
+            'storagenode',
+            [
+                'isMaster' => 1,
+                'isEnabled' => 1
+            ]
+        );
+        $StorageNodes = [];
+        // Initialized up front because it is handed to the hook below by
+        // reference. A server that masters no node never entered the loop,
+        // so $MasterIDs auto-vivified to null, and the Location plugin's
+        // alterMasters() then called fastmerge() with it -- `array + null`,
+        // a PHP 8 TypeError. Being an Error rather than an Exception it
+        // walked past the service loop's catch and killed the child, which
+        // was re-forked straight back into it. That is every non-master node
+        // running the multicast daemon with the Location plugin on (#815).
+        $MasterIDs = [];
+        foreach ($MasterIDsFound as $id) {
+            $nodeIP = Route::getIds('storagenode', ['id' => $id], 'ip');
+            $ip = self::resolveHostname(
+                (string)array_shift($nodeIP)
+            );
+            if (!in_array($ip, self::$ips)) {
+                continue;
+            }
+            // getItem(), not indiv(): a node that vanished between the list
+            // and the fetch used to exit the daemon child here. Refs #907.
+            //
+            // No `online` check. This node is the machine running the daemon,
+            // so it is reachable by definition, and requiring an answer from
+            // its sshd let a stopped sshd switch off multicast, which needs
+            // no ssh at all. 1.5 never checked here.
+            $StorageNode = Route::getItem('storagenode', $id);
+            if (!$StorageNode) {
+                continue;
+            }
+            $StorageNodes[] = $StorageNode;
+            $MasterIDs[] = $StorageNode->id;
+            unset($StorageNode);
+        }
+        self::$HookManager->processEvent(
+            'CHECK_NODE_MASTERS',
+            [
+                'StorageNodes' => &$StorageNodes,
+                'FOGServiceClass' => &$this,
+                'MasterIDs' => &$MasterIDs
+            ]
+        );
+        if (count($StorageNodes) > 0) {
+            return $StorageNodes;
+        }
+        throw new \Exception(
+            _(' | This is not the master node')
+        );
+    }
+    /**
+     * Wait to ensure the network interface is ready
+     *
+     * @return void
+     */
+    public function waitInterfaceReady()
+    {
+        for (;;) {
+            self::getIPAddress(true);
+            // Re-read on every pass, because this comparison has two sides
+            // and only one of them used to be live.
+            //
+            // getIPAddress(true) forces a fresh read of what the machine
+            // currently holds, so the loop already intends to re-poll. The
+            // node addresses it is compared against, though, were read once
+            // in the constructor and never again -- so if they did not match
+            // when the daemon started, they could not begin to match, and the
+            // loop below had no exit. The daemon then sat on sleep(10)
+            // forever while systemd reported the unit active, which is the
+            // failure mode that is hardest to notice.
+            //
+            // That is not hypothetical: it is what a re-IP looks like. The
+            // server's address changes, every daemon comes up unable to match
+            // itself against a storagenode row that still holds the old
+            // address, and the admin corrects the row in the UI -- which is
+            // exactly the fix, and which used to require restarting all ten
+            // daemons before it took. Now the next pass sees it.
+            self::$knownips = self::loadKnownIps();
+            // A storage node address being up is enough, as in 1.5. Waiting
+            // for FOG_WEB_HOST too never ends on a storage node: that is the
+            // main server's address, not one of the node's own.
+            if (count(self::$ips)
+                && array_intersect(self::$knownips, self::$ips)
+            ) {
+                break;
+            }
+            self::outall(
+                sprintf(
+                    '%s: %s',
+                    _('Interface not ready, waiting for it to come up'),
+                    // The node addresses the loop waits for, not the main
+                    // server's FOG_WEB_HOST, which it no longer waits for.
+                    implode(', ', (array)self::$knownips)
+                )
+            );
+            sleep(10);
+        }
+        foreach (self::$ips as &$ip) {
+            self::outall(
+                sprintf(_('Interface Ready with IP Address: %s'), $ip)
+            );
+            unset($ip);
+        }
+    }
+    /**
+     * Wait to ensure the DB is ready
+     *
+     * @return void
+     */
+    public function waitDbReady()
+    {
+        // A loop, not recursion, for the same reason waitInterfaceReady() is
+        // one: every ten-second wait used to add a stack frame that was never
+        // unwound, so the cost of waiting grew without bound. PHP has no tail
+        // calls, so a database that stays down does not just block the daemon
+        // -- it slowly consumes it.
+        //
+        // The test stays in its original positive form deliberately. Written
+        // as `while (!getLink())` the analyzer calls the negation always-false,
+        // because PDODB::link() is documented `@return object` while it in
+        // fact returns false on a failed connect and null after a disconnect
+        // -- the class guards on `!self::$_link` in a dozen places, so the
+        // docblock is simply wrong. Correcting it is right but is not this
+        // change: the accurate type immediately reaches
+        // FOGManagerController::sqlexec(), which takes `@param resource $db`
+        // and calls $db->prepare() with no guard, and deciding what that
+        // should do when the link is false is a DataTables error-handling
+        // question, not a daemon one.
+        for (;;) {
+            if (DatabaseManager::getLink()) {
+                return;
+            }
+            self::outall(
+                sprintf(
+                    'FOGService: %s - %s',
+                    self::shortName($this),
+                    _('Waiting for mysql to be available')
+                )
+            );
+            sleep(10);
+        }
+    }
+    /**
+     * Displays the banner for fog services
+     *
+     * @return void
+     */
+    public function getBanner()
+    {
+        // GH-497: this was twenty lines of ASCII art per start. Now that the
+        // log survives a restart it is repeated noise rather than a one-off
+        // header, and it pushed real output out of view in a `tail`. One line
+        // keeps what the banner was actually useful for -- a visible marker of
+        // where a restart begins, and which build is running.
+        //
+        // Called from run() now rather than from each entry point, so it is
+        // emitted once per daemon start exactly as before. The signature is
+        // unchanged: MulticastManager overrides run() and still calls it.
+        self::outall(
+            sprintf(
+                '===== FOG %s -- %s starting =====',
+                FOG_VERSION,
+                self::shortName($this)
+            )
+        );
+    }
+    /**
+     * Outputs the string passed
+     *
+     * @param string $string the string to output
+     *
+     * @return void
+     */
+    public static function outall($string)
+    {
+        self::wlog("$string\n", static::$log);
+        return;
+    }
+    /**
+     * Get's the current datetime
+     *
+     * @return string
+     */
+    public static function getDateTime()
+    {
+        return self::niceDate()->format('m-d-y g:i:s a');
+    }
+    /**
+     * Rotates a service log that has reached its size limit.
+     *
+     * GH-497: this used to unlink the log outright, which threw away the
+     * run you most likely wanted to read -- the one that had just filled
+     * the file. Shift the numbered generations instead and drop only the
+     * oldest, so there is always history behind the live file.
+     *
+     * Kept at a fixed five generations rather than a new setting. Disk cost
+     * is SERVICE_LOG_SIZE * (KEEP + 1) and admins already control the first
+     * term, so a second knob buys nothing and would cost a schema step on
+     * both branches.
+     *
+     * Two writers can race here: the supervisor and its forked child share
+     * a log, and both could see an oversize file and rotate. The loss is a
+     * duplicated shift, not corruption, and wlog() holds its handle only
+     * for the length of one write -- not worth a lock file.
+     *
+     * @param string $path the log path to rotate
+     *
+     * @return void
+     */
+    protected static function rotateLog($path)
+    {
+        $keep = 5;
+        if (file_exists("{$path}.{$keep}")) {
+            unlink("{$path}.{$keep}");
+        }
+        // Descending. Going the other way would overwrite .2 with .1 before
+        // .2 itself had been moved up to .3.
+        for ($i = $keep - 1; $i >= 1; $i--) {
+            if (file_exists("{$path}.{$i}")) {
+                rename("{$path}.{$i}", sprintf('%s.%d', $path, $i + 1));
+            }
+        }
+        rename($path, "{$path}.1");
+    }
+    /**
+     * Outputs the passed string to the log
+     *
+     * @param string $string the string to write to log
+     * @param string $path   the log path to write to
+     *
+     * @return void
+     */
+    protected static function wlog($string, $path)
+    {
+        if (file_exists($path)) {
+            $filesize = (double)self::getFilesize($path);
+            $max_size = (double)self::getSetting('SERVICE_LOG_SIZE');
+            if (!$max_size) {
+                $max_size = 500000;
+            }
+            if ($filesize >= $max_size) {
+                self::rotateLog($path);
+            }
+        }
+        $fh = fopen($path, 'ab');
+        if (!$fh) {
+            return;
+        }
+        fwrite(
+            $fh,
+            sprintf(
+                '[%s] %s',
+                self::getDateTime(),
+                $string
+            )
+        );
+        fclose($fh);
+    }
+    /**
+     * Attempts to start the service
+     *
+     * @return void
+     */
+    public function serviceStart()
+    {
+        self::outall(
+            sprintf(
+                ' * Starting %s Service',
+                self::shortName($this)
+            )
+        );
+        self::outall(
+            sprintf(
+                ' * Checking for new items every %s seconds',
+                static::$zzz
+            )
+        );
+        self::outall(' * Starting service loop');
+        return;
+    }
+    /**
+     * Runs the service
+     *
+     * @return void
+     */
+    public function serviceRun()
+    {
+        $this->waitDbReady();
+        $tmpTime = (int) self::getSetting(static::$sleeptime);
+        if (static::$zzz != $tmpTime) {
+            static::$zzz = $tmpTime;
+            self::outall(
+                sprintf(
+                    " | Sleep time has changed to %s seconds",
+                    static::$zzz
+                )
+            );
+        }
+    }
+    /**
+     * The whole life of a daemon: bring it up, then run it until killed.
+     *
+     * This is the loop that used to be copy-pasted into each of the ten
+     * entry points under packages/service/. Those files are named for their
+     * systemd unit and so carry no extension, which put them outside every
+     * *.php filter in the tree -- PHPStan's paths, bin/import-core-classes.php
+     * and tests/no-bare-core-references.test.php alike. The PSR-4 sweep
+     * therefore skipped all ten, each kept a bare `FOGCore::niceDate()` that
+     * no longer resolved, and every daemon died one iteration in while systemd
+     * reported the unit active (GH-1498).
+     *
+     * Living here instead of there is the actual fix for that class of bug:
+     * this file is analyzed, swept and deployed by the same paths as the rest
+     * of core, and what remains in packages/service/ is a five-line stub with
+     * no logic left to drift. ExecStart deliberately still points at that
+     * stub rather than into the webroot -- eight of the ten units run as root
+     * with Restart=always, and the webroot is writable by the web user.
+     *
+     * @return void
+     */
+    public function run()
+    {
+        $this->getBanner();
+        $this->waitInterfaceReady();
+        $this->waitDbReady();
+        $this->serviceStart();
+        $nextrun = null;
+        // for(;;) rather than while(true), matching Service_persist()'s own
+        // supervisor loop in packages/service/lib/service_lib.php.
+        for (;;) {
+            if (!static::$zzz) {
+                static::$zzz = static::$sleepdefault;
+            }
+            if (null === $nextrun) {
+                $this->serviceRun();
+                $nextrun = $this->nextRunAfterPass($this->scheduleNextRun());
+                $this->releaseDbWhileIdle();
+            }
+            if (self::niceDate() < $nextrun) {
+                $this->waitUntilDue($nextrun);
+                continue;
+            }
+            // Reconnect for the pass. Not every serviceRun() override calls
+            // the parent, which is where waitDbReady() otherwise runs.
+            $this->waitDbReady();
+            $nextrun = $this->scheduleNextRun();
+            $this->serviceRun();
+            $nextrun = $this->nextRunAfterPass($nextrun);
+            $this->releaseDbWhileIdle();
+        }
+    }
+    /**
+     * Close the database connection until the next pass (forum 18345).
+     *
+     * A daemon used to keep its connection for its whole life, asleep or
+     * not. Every FOG server runs eleven daemons, storage nodes included, and
+     * all of them connect to the main server's database. A main server with
+     * twenty storage nodes then held several hundred idle connections, past
+     * MariaDB's default max_connections of 151. Once full, the web UI and the
+     * agents could not connect at all.
+     *
+     * Kept while a transfer is live: waitUntilDue() reaps it through
+     * doHousekeeping(), which can query. The idle wait otherwise reads
+     * nothing from the database, and run() reconnects before the next pass.
+     * ImageVerify is the exception: its waitUntilDue() override looks for a
+     * verify request every minute, so it reconnects for that look
+     * (waitDbReady()) and calls this method again when the look is done.
+     *
+     * @return void
+     */
+    protected function releaseDbWhileIdle()
+    {
+        if (!empty($this->procRef)) {
+            return;
+        }
+        PDODB::disconnect();
+    }
+    /**
+     * The next run, once the pass is over. The interval is taken from the
+     * START of a pass (scheduleNextRun() runs before serviceRun()), so a
+     * pass cannot use scheduleNextRun() to bring the next one forward on
+     * what it just found. A service that must bring the next run forward
+     * overrides this. The default changes nothing.
+     *
+     * @param \DateTime $nextrun the run scheduled before the pass
+     *
+     * @return \DateTime
+     */
+    protected function nextRunAfterPass($nextrun)
+    {
+        return $nextrun;
+    }
+    /**
+     * Idle until the next pass is due, reaping transfers while any are live.
+     *
+     * The loop used to wake ten times a second unconditionally -- usleep(100000)
+     * plus a doHousekeeping() -- whatever the service was waiting for. Measured
+     * on an idle server that is 43 s of CPU per day per daemon, 432 s across the
+     * ten, none of it doing anything: ImageSize spends an hour between passes and
+     * woke 36,000 times to get there.
+     *
+     * The 100ms tick is not arbitrary, though, and this is why the rate is
+     * conditional rather than simply longer. cleanupProcList() is what notices a
+     * finished replication transfer, closes its pipes and proc_close()s it; at a
+     * slower rate a completed transfer sits unreaped, and its "Sync finished"
+     * line arrives late. So: tick at the old rate exactly while there is
+     * something in $procRef to reap, and idle properly when there is not.
+     *
+     * $procRef is populated only by startTasking(), i.e. only by the two
+     * replicators and MulticastManager, and only while a transfer is actually
+     * running. Every other daemon, and those three between transfers, take the
+     * cheap path -- which is the case that was costing everything.
+     *
+     * The cap keeps a long interval from becoming a long blind spot:
+     * serviceRun() re-reads $sleeptime each pass, so an admin shortening a
+     * 3600 s interval would otherwise not be noticed until the pass after next.
+     * Shutdown does not depend on it -- the child clears its signal handlers in
+     * Service_persist(), so SIGTERM ends it mid-sleep.
+     *
+     * @param \DateTime $nextrun when the next pass is due
+     *
+     * @return void
+     */
+    protected function waitUntilDue($nextrun)
+    {
+        if (!empty($this->procRef)) {
+            usleep(100000);
+            $this->doHousekeeping();
+            // The last transfer may just have been reaped: release now,
+            // not only at the end of the next pass.
+            $this->releaseDbWhileIdle();
+            return;
+        }
+        $nap = self::idleNap($nextrun->getTimestamp() - time());
+        if ($nap < 1) {
+            usleep(100000);
+            return;
+        }
+        sleep($nap);
+    }
+    /**
+     * Whole seconds to sleep, given the seconds left before the next pass.
+     *
+     * Split out from waitUntilDue() so the arithmetic can be tested without a
+     * database, a service instance or a five-second wait -- the surrounding
+     * method is all side effects, and a test of it could only ever assert on
+     * elapsed wall-clock, which is exactly the kind of assertion that goes
+     * flaky and then gets deleted.
+     *
+     * 0 means "do not sleep": the pass is due now, or its deadline has
+     * already gone by, and the caller should tick straight through.
+     *
+     * @param int $remaining seconds until the next pass is due
+     *
+     * @return int
+     */
+    public static function idleNap($remaining)
+    {
+        if ($remaining < 1) {
+            return 0;
+        }
+        return (int)min($remaining, self::IDLE_TICK_CAP);
+    }
+    /**
+     * When the next pass is due: now, plus this service's sleep time.
+     *
+     * The pluralization this replaces was inverted -- `$zzz != 1 ? '' : 's'`
+     * appended the "s" only when the interval was exactly one second, giving
+     * "+1 seconds" and "+600 second". DateTime::modify() accepts either form,
+     * so nothing misbehaved; dropping the ternary removes the trap rather
+     * than inverting it.
+     *
+     * @return \DateTime
+     */
+    protected function scheduleNextRun()
+    {
+        return self::niceDate()->modify(
+            sprintf('+%d seconds', (int)static::$zzz)
+        );
+    }
+    /**
+     * The files of a sync item on this node, hidden files included.
+     *
+     * Regular files only. A symlink is never listed and never entered, and a
+     * path that SyncPath::isExcluded() names is left out, as the lftp options
+     * leave it out. FOGFTP::listrecursive() with its sync flag does the same
+     * on the target.
+     *
+     * @param string $path The real path of the folder.
+     * @param string $rel  The part below $path, for the recursion.
+     *
+     * @return array The absolute file paths.
+     */
+    protected static function syncLocalFiles($path, $rel = '')
+    {
+        $dir = $rel === '' ? $path : "$path/$rel";
+        $files = [];
+        $names = @scandir($dir);
+        if (false === $names) {
+            // An unreadable folder has no files to list. Casting false to an
+            // array would give [false], which names "$dir/" again: the same
+            // folder, for ever.
+            self::outall(
+                ' | ' . sprintf(
+                    _('Cannot read the folder %s, so it is not listed.'),
+                    $dir
+                )
+            );
+            return $files;
+        }
+        foreach ($names as $name) {
+            if (in_array($name, ['.', '..'], true)) {
+                continue;
+            }
+            $full = "$dir/$name";
+            $relName = $rel === '' ? $name : "$rel/$name";
+            if (is_link($full) || SyncPath::isExcluded($relName)) {
+                continue;
+            }
+            if (is_dir($full)) {
+                $files = self::fastmerge(
+                    $files,
+                    self::syncLocalFiles($path, $relName)
+                );
+            } elseif (is_file($full)) {
+                $files[] = $full;
+            }
+        }
+        return $files;
+    }
+    /**
+     * Replicates data without having to keep repeating
+     *
+     * @param int    $myStorageGroupID this servers groupid
+     * @param int    $myStorageNodeID  this servers nodeid
+     * @param object $Obj              that is trying to send data
+     * @param bool   $master           master->master or master->nodes
+     * @param bool   $deleteTargetOnlyFiles delete a file that exists only on
+     *                                      the target; false keeps it (#2322).
+     * @param array  $pullNodeIDs      the target nodes that pull this image
+     *                                 over HTTPS, so get no FTP push (ADR
+     *                                 0046, step 2).
+     *
+     * @return void
+     */
+    protected function replicateItems(
+        $myStorageGroupID,
+        $myStorageNodeID,
+        $Obj,
+        $master = false,
+        $deleteTargetOnlyFiles = true,
+        array $pullNodeIDs = []
+    ) {
+        $unique = function ($item) {
+            return array_keys(array_flip(array_filter($item)));
+        };
+        $itemType = $master ? 'group' : 'node';
+        $groupID = $myStorageGroupID;
+        if ($master) {
+            // Resolve the groups BEFORE $find is built. Between 2018 and
+            // this fix the assignment sat inside the second `if ($master)`
+            // below, after $find had already copied $groupID by value -- so
+            // it was a dead write and master->master replication searched
+            // the replicator's OWN group. A group has one master, the loop
+            // below then skips it as self, and the count check reported
+            // "There are no members to sync to" on every cycle of every
+            // install. Group->Nodes was never affected: it wants exactly
+            // this group and does not enter the branch.
+            $groupID = $Obj->get('storagegroups');
+        }
+        $find = [
+            'isEnabled' => [1],
+            'storagegroupID' => $groupID
+        ];
+        if ($master) {
+            $find['isMaster'] = [1];
+        }
+        // getItem(), not indiv(): the two throws below are what this method
+        // already uses to report "cannot sync from here", and a node that has
+        // been deleted belongs with them rather than exiting. Refs #907.
+        $myStorageNode = Route::getItem('storagenode', $myStorageNodeID);
+        if (!$myStorageNode) {
+            throw new \Exception(_('This node could not be found'));
+        }
+        if (!$myStorageNode->isMaster) {
+            throw new \Exception(_('This is not the master for this group'));
+        }
+        if (!$myStorageNode->online) {
+            throw new \Exception(_('This node does not appear to be online'));
+        }
+        $StorageNodes = Route::getList('storagenode', $find);
+        // Short name: compared to 'Snapin' below to pick between the
+        // snapin path fields and the image path fields.
+        $objType = self::shortName($Obj);
+        // A sync item (#2336) never copies a symlink or a key file, and it
+        // lists hidden files: every file of ssl/CA is a dotfile.
+        $isSyncItem = 'SyncPath' === $objType;
+        // A snapin is one file in the node's snapin folder. It gets the same
+        // rules as a sync item: its file name and both folders are checked
+        // on every pass, and lftp runs as root.
+        $isSnapin = 'Snapin' === $objType;
+        $groupOrNodeCount = count($StorageNodes);
+        $counttest = 2;
+        if (!$master) {
+            $groupOrNodeCount--;
+            $counttest--;
+        }
+        $name = $Obj->get('name');
+        // A name can hold a newline, which would forge a log line. The log
+        // lines below show it escaped; the raw name stays the key. A literal
+        // mask, not a constant: the tests lift this method out of the class.
+        $shownName = addcslashes((string)$name, "\0..\37\177");
+        // The key of this item in the process table. One daemon now runs a
+        // sync path and a snapin in turn (#2336), and the two can share a
+        // name, so the kind is part of the key.
+        $procKey = $objType . ':' . $name;
+        // The Storage Sync overview shows what this pass decided for each
+        // sync item and snapin on each target node (schema 533). An image
+        // keeps imageVerifications and writes no row here. A write that fails
+        // is logged and never ends the pass.
+        $stateKind = $isSyncItem ? 'syncpath' : ($isSnapin ? 'snapin' : null);
+        $stateItemID = (int)$Obj->get('id');
+        $recordState = function ($nodeID, $state, $message = '') use ($stateKind, $stateItemID) {
+            if (null === $stateKind) {
+                return;
+            }
+            try {
+                (new SyncStateManager())->record(
+                    $stateKind,
+                    $stateItemID,
+                    (int)$nodeID,
+                    $state,
+                    (string)$message
+                );
+            } catch (\Throwable $e) {
+                self::outall(
+                    ' * ' . sprintf(
+                        _('Could not record the sync state of node %1$d: %2$s'),
+                        (int)$nodeID,
+                        addcslashes($e->getMessage(), "\0..\37\177")
+                    )
+                );
+            }
+        };
+        // The same state for every target node of the item: the nodes of
+        // the pass but this one, and, for a group to group pass, but the
+        // nodes of this group.
+        $recordTargets = function ($state, $message) use ($recordState, $StorageNodes, $master, $myStorageNodeID, $myStorageGroupID) {
+            foreach ($StorageNodes as $target) {
+                if ($target->id == $myStorageNodeID) {
+                    continue;
+                }
+                if ($master && $target->storagegroupID == $myStorageGroupID) {
+                    continue;
+                }
+                $recordState($target->id, $state, $message);
+            }
+        };
+        if ($groupOrNodeCount < $counttest) {
+            self::outall(
+                ' * ' . _('Not syncing') . ' ' . $objType . ' '
+                . _('between') . ' ' . _($itemType) . 's'
+            );
+            self::outall(
+                ' | ' . $objType . ' ' . _('Name') . ': ' . $shownName
+            );
+            self::outall(
+                ' | ' . _('There are no members to sync to')
+            );
+            return;
+        }
+        // #2366: lftp runs as the storage account through setpriv. Refuse
+        // the whole transfer here, before the compare loop deletes any
+        // node file. Refusing later would delete a mismatched file every
+        // cycle and never send its replacement. Never fall back to root.
+        $runAs = self::_runAsAccount();
+        $setpriv = self::_setprivPath();
+        $refusal = self::runAsRefusal($runAs, $setpriv, $objType, $shownName);
+        if ('' !== $refusal) {
+            self::outall(' * ' . $refusal);
+            $recordTargets('refused', $refusal);
+            return;
+        }
+        // The key of the once-only "no trusted source" row (#2429, ADR 0021):
+        // an image on this node. Built for every item; only the Image
+        // guards below use it.
+        $noSourceKey = 'nosource|' . (int)$Obj->get('id') . '|'
+            . (int)$myStorageNodeID . '|';
+        // #2429: a copy FOGImageVerify recorded as Failed is not the truth.
+        // Without this guard the cached hash of the corrupt master makes
+        // every good replica file a mismatch: it is deleted and the corrupt
+        // file is uploaded, and a file the master lacks is deleted on every
+        // replica. Skip the image for this cycle, before any delete or
+        // transfer. Only the stored Failed at the current generation blocks.
+        if (self::_sourceFailed($objType, $Obj, $myStorageNodeID)) {
+            self::outall(
+                ' * ' . sprintf(
+                    _('%s: the copy on this node failed verification; it is not replicated until it verifies'),
+                    $shownName
+                )
+            );
+            // Every cycle meets this until the copy verifies: one row for
+            // the source, the generation and the reason.
+            self::_auditImageOnce(
+                $noSourceKey . (int)$Obj->get('generation') . '|failed',
+                Audit::IMAGE_REPAIR_NOSOURCE,
+                Audit::SOURCE_REPLICATOR,
+                (int)$Obj->get('id'),
+                (string)$Obj->get('name'),
+                sprintf(
+                    'Replication skipped: the copy on node %s failed verification',
+                    self::_nodeLabel($myStorageNode->name, $myStorageNodeID)
+                ),
+                Audit::FAILED
+            );
+            return;
+        }
+        // #2429, IMAGEVERIFYREPAIR: with the setting on, this node is a
+        // trusted source only while its own copy is Verified at the image's
+        // current generation. Expired, Pending, Stale, never verified and
+        // Unavailable all count as not verified, as in the deploy policy. A
+        // copy that was never checked must not overwrite a replica that
+        // may be the good one. A capture that is queued or running is writing
+        // the folder, so it defers too. Off (the default) reads nothing here.
+        $repairOn = self::_repairEnabled($objType);
+        if ($repairOn) {
+            if (!self::_sourceVerified($Obj, $myStorageNodeID)) {
+                self::outall(
+                    ' * ' . sprintf(
+                        _('%s: the copy on this node is not verified; it is not replicated until it verifies'),
+                        $shownName
+                    )
+                );
+                // As for a Failed source above: once, not every cycle. Not
+                // until the source has stayed unverified for one verify pass
+                // interval: a new capture waits for its own verify (the
+                // handoff marks it; a large image hashes for minutes), which
+                // is expected, so the log line above is enough. After that
+                // the source is truly stuck (FOGImageVerify off or stopped on
+                // this node, for example), and the row is written. The first
+                // sighting is kept in the memo under the same prefix, so it
+                // is forgotten when the source verifies. (Not the capture
+                // time: images.imageLastDeploy is written by every deploy.)
+                $unverifiedKey = $noSourceKey . (int)$Obj->get('generation')
+                    . '|unverified';
+                $sinceKey = $unverifiedKey . '|since';
+                if (!isset(self::$auditOnce[$sinceKey])) {
+                    self::$auditOnce[$sinceKey] = time();
+                }
+                if (time() - self::$auditOnce[$sinceKey]
+                    >= self::_verifyPassSeconds()
+                ) {
+                    self::_auditImageOnce(
+                        $unverifiedKey,
+                        Audit::IMAGE_REPAIR_NOSOURCE,
+                        Audit::SOURCE_REPLICATOR,
+                        (int)$Obj->get('id'),
+                        (string)$Obj->get('name'),
+                        sprintf(
+                            'Replication skipped: the copy on node %s is not verified',
+                            self::_nodeLabel($myStorageNode->name, $myStorageNodeID)
+                        ),
+                        Audit::FAILED
+                    );
+                }
+                return;
+            }
+            // The source is trusted again: a later skip is a new event.
+            self::_auditForget($noSourceKey);
+            if (ImageIntegrity::isBeingCaptured((int)$Obj->get('id'))) {
+                self::outall(
+                    ' * ' . sprintf(
+                        _('%s: a capture is queued or running; it is not replicated until the capture ends'),
+                        $shownName
+                    )
+                );
+                return;
+            }
+        } elseif ('Image' === $objType) {
+            // Setting off: only the Failed guard above can skip an image,
+            // and it did not.
+            self::_auditForget($noSourceKey);
+        }
+        self::outall(
+            ' * ' . _('Found') . ' ' . _($objType) . ' ' . _('to transfer to')
+            . ' ' . $groupOrNodeCount . ' '
+            . (
+                $groupOrNodeCount == 1 ?
+                _($itemType) :
+                _($itemType) . 's'
+            )
+        );
+        self::outall(
+            ' | ' . _($objType)
+            . ' ' . _('Name') . ': ' . $shownName
+        );
+        $pathField = 'ftppath';
+        $fileField = 'path';
+        if ($objType == 'Snapin') {
+            $pathField = 'snapinpath';
+            $fileField = 'file';
+        }
+        $myDir = '/' . trim($myStorageNode->{$pathField}, '/') . '/';
+        $myFile = $Obj->get($fileField);
+        $myAdd = "{$myDir}{$myFile}";
+        // A sync item path is refused with a log line (#2336): one for the
+        // item when the master refuses it, one per node when a target does,
+        // naming the node that is skipped. The row can be edited in the
+        // database directly, so every pass checks it again. A log line, not
+        // UI: the reason is a whole sentence that names the path, as data.
+        // A snapin uses the same closure, with its own whole-sentence line.
+        // $nodeID is the target the refusal is about. A refusal with no node
+        // and no $nodeID refuses the item for every target node; with a
+        // $nodeID it is recorded for that node only (the late symlink check).
+        $refuseSync = function ($reason, $node = null, $nodeID = null) use ($Obj, $shownName, $isSnapin, $recordState, $recordTargets) {
+            // A reason can quote a path or a node field. Escape it too, so
+            // no value can forge a log line. The escape skips `\`, so an
+            // already escaped value stays as it is.
+            $reason = addcslashes((string)$reason, "\0..\37\177");
+            if (null !== $nodeID) {
+                $recordState($nodeID, 'refused', $reason);
+            } else {
+                $recordTargets('refused', $reason);
+            }
+            if (null === $node) {
+                $format = $isSnapin
+                    ? _('Not syncing snapin %1$s (id %2$d): %3$s')
+                    : _('Not syncing sync path %1$s (id %2$d): %3$s');
+                self::outall(
+                    ' * ' . sprintf(
+                        $format,
+                        $shownName,
+                        $Obj->get('id'),
+                        $reason
+                    )
+                );
+                return;
+            }
+            $node = addcslashes((string)$node, "\0..\37\177");
+            $format = $isSnapin
+                ? _('Not syncing snapin %1$s (id %2$d) to %3$s: %4$s')
+                : _('Not syncing sync path %1$s (id %2$d) to %3$s: %4$s');
+            self::outall(
+                ' * ' . sprintf(
+                    $format,
+                    $shownName,
+                    $Obj->get('id'),
+                    $node,
+                    $reason
+                )
+            );
+        };
+        // The reason when rule D finds a symlink on the master, here and in
+        // the late re-check before lftp starts.
+        $symlinkReason = $isSnapin
+            ? sprintf(
+                _('The snapin file %s is a symlink, or a folder in its path is.'),
+                $myFile
+            )
+            : sprintf(
+                _('A folder in the path %s is a symlink.'),
+                $myFile
+            );
+        // The master's real path of a sync item, once rule D has checked it.
+        $realAdd = false;
+        if ($isSyncItem || $isSnapin) {
+            $reason = null;
+            if ($isSnapin) {
+                // Rule A: the file is one plain name. A row can be edited in
+                // the database, so ../../tftpboot/ipxe.efi is checked here.
+                $reason = SyncPathRules::snapinFileRefusal((string)$myFile);
+            } else {
+                // Rule A: the stored path is in its canonical form. This
+                // refuses `..`, a leading `/`, a dot-folder and a key file
+                // name.
+                try {
+                    if (SyncPathRules::normalize((string)$myFile) !== $myFile) {
+                        $reason = sprintf(
+                            _('The path %s is not in its canonical form.'),
+                            $myFile
+                        );
+                    }
+                } catch (\InvalidArgumentException $e) {
+                    $reason = $e->getMessage();
+                }
+            }
+            // Rule D: the master's real path is base/rel, so no component is
+            // a symlink (the base itself may be one), the deny list holds on
+            // the real path, and the item is a folder (a sync item) or a
+            // regular file (a snapin). A path that is not there is left to
+            // the "cannot be reached" check below.
+            if (null === $reason && file_exists($myAdd)) {
+                // realpath() answers from PHP's realpath cache, which another
+                // process's rename or symlink does not clear. The daemon is
+                // long-lived, so read the file system, not the cache.
+                clearstatcache(true);
+                $realDir = realpath($myDir);
+                $realAdd = realpath($myAdd);
+                if (false === $realDir || false === $realAdd
+                    || $realAdd !== rtrim($realDir, '/') . '/' . $myFile
+                ) {
+                    $reason = $symlinkReason;
+                } elseif ($isSnapin) {
+                    $reason = SyncPathRules::snapinBaseRefusal($realDir);
+                    if (null === $reason && !is_file($realAdd)) {
+                        $reason = sprintf(
+                            _('The snapin file %s is not a regular file.'),
+                            $myFile
+                        );
+                    }
+                } else {
+                    $reason = SyncPathRules::fullPathRefusal($realDir, $myFile);
+                    if (null === $reason && !is_dir($realAdd)) {
+                        $reason = sprintf(
+                            _('The path %s is not a folder.'),
+                            $myFile
+                        );
+                    }
+                }
+            }
+            if (null !== $reason) {
+                $refuseSync($reason);
+                return;
+            }
+        }
+        $myAddItem = false;
+        foreach ($StorageNodes as $i => &$StorageNode) {
+            if ($StorageNode->id == $myStorageNodeID) {
+                continue;
+            }
+            // The node pulls this image over HTTPS (ADR 0046, step 2). No
+            // FTP push, and no fallback to one: a failed pull shows on the
+            // node's own verification row.
+            if (in_array((int)$StorageNode->id, $pullNodeIDs, true)) {
+                self::outall(
+                    ' * ' . sprintf(
+                        _('Image %1$s: %2$s pulls over HTTPS, no FTP push'),
+                        $shownName,
+                        addcslashes((string)$StorageNode->name, "\0..\37\177")
+                    )
+                );
+                continue;
+            }
+            // Take the FTP credential off the LIST row, before the re-fetch
+            // below replaces the object. It is the row this loop actually
+            // selected on, and reading it here means the credential does not
+            // depend on what a second trip through the router hands back.
+            //
+            // It used to be load-bearing rather than tidy: getItem() went
+            // through getter(), which stripped storagenode pass and key at
+            // the source, so the re-fetched object had no password on it and
+            // every replication login was refused -- reported as a stale
+            // password for the node when the stored one was correct all
+            // along. That asymmetry is gone; getItem() and getList() now both
+            // hand internal callers the whole object and the API emitter is
+            // the only thing that removes secrets.
+            $nodeUser = $StorageNode->user;
+            $nodePass = $StorageNode->pass;
+            // getItem(), not indiv(): a node that vanished between the list
+            // and the fetch used to exit the daemon child here. Refs #907.
+            // Still the right call -- `online` is computed by getter() and is
+            // not carried on a list row, so this is where it comes from.
+            $StorageNode = Route::getItem('storagenode', $StorageNode->id);
+            if (!$StorageNode) {
+                continue;
+            }
+            if ($master && $StorageNode->storagegroupID == $myStorageGroupID) {
+                continue;
+            }
+            if (!$StorageNode->online) {
+                self::outall(
+                    ' | ' . $StorageNode->name . ' '
+                    . _('server does not appear to be online')
+                );
+                $recordState(
+                    $StorageNode->id,
+                    'offline',
+                    _('server does not appear to be online')
+                );
+                continue;
+            }
+            // Skip an item whose transfer is still going. Without this the
+            // checks below see the half-copied remote file, delete it for a
+            // size mismatch, and killTasking() restarts lftp from nothing.
+            $running = $this->_transferRunning($itemType, $procKey, $i);
+            if (null !== $running) {
+                self::outall(
+                    ' | ' . _('Replication already running with PID')
+                    . ': ' . $this->getPID($running)
+                );
+                $recordState($StorageNode->id, 'running');
+                continue;
+            }
+            // #2429, IMAGEVERIFYREPAIR: a target that a client images from
+            // right now keeps its files, and only that target is skipped. A
+            // target that already failed its repair three times at this
+            // generation is left as it is: another delete and recopy would
+            // only repeat the failure. An administrator fixes the copy and
+            // clicks Verify Image, and a Verified result clears the count.
+            if ($repairOn) {
+                if (ImageIntegrity::isBeingDeployedTo(
+                    (int)$Obj->get('id'),
+                    (int)$StorageNode->id
+                )) {
+                    self::outall(
+                        ' | ' . sprintf(
+                            _('%s: a deploy is running; replication waits'),
+                            $StorageNode->name
+                        )
+                    );
+                    continue;
+                }
+                $capKey = 'repairfailed|' . (int)$Obj->get('id') . '|'
+                    . (int)$StorageNode->id . '|';
+                if (self::_repairCapReached($Obj, $StorageNode->id)) {
+                    self::outall(
+                        ' | ' . sprintf(
+                            _('%1$s: repair stopped after %2$d attempts'),
+                            $StorageNode->name,
+                            ImageVerificationManager::REPAIR_MAX_ATTEMPTS
+                        )
+                    );
+                    // The cap stays reached on every cycle after this one,
+                    // so the row is written once for the target at this
+                    // generation (the memo is the process's; a restart
+                    // writes one more, see $auditOnce). Only once the last
+                    // attempt has a Failed result at this generation: until
+                    // then it may still verify (a slow transfer, or a large
+                    // image still hashing), and "failed" then "succeeded"
+                    // would both be in the log. The memo is set only when
+                    // the row is written, so a later cycle writes it.
+                    $capRow = (new ImageVerificationManager())->currentRow(
+                        (int)$Obj->get('id'),
+                        (int)$StorageNode->id
+                    );
+                    if (null !== $capRow
+                        && ImageIntegrity::FAILED === $capRow['state']
+                        && (int)$Obj->get('generation') === $capRow['generation']
+                    ) {
+                        self::_auditImageOnce(
+                            $capKey . (int)$Obj->get('generation'),
+                            Audit::IMAGE_REPAIR_FAILED,
+                            Audit::SOURCE_REPLICATOR,
+                            (int)$Obj->get('id'),
+                            (string)$Obj->get('name'),
+                            sprintf(
+                                'Repair stopped on node %s after %d attempts',
+                                self::_nodeLabel($StorageNode->name, $StorageNode->id),
+                                ImageVerificationManager::REPAIR_MAX_ATTEMPTS
+                            ),
+                            Audit::FAILED
+                        );
+                    }
+                    continue;
+                }
+                // Below the cap again (a Verified result cleared the count):
+                // a later failure at the cap is a new event.
+                self::_auditForget($capKey);
+            }
+            // A sync item or snapin that was not there for rule D is not
+            // there now.
+            if (!file_exists($myAdd) || !is_readable($myAdd)
+                || (($isSyncItem || $isSnapin) && false === $realAdd)
+            ) {
+                self::outall(
+                    ' * ' . _('Not syncing') . ' ' . $objType
+                    . ' ' . _('between') . ' ' . _($itemType) . 's'
+                );
+                self::outall(
+                    ' | ' . _($objType)
+                    . ' ' . _('Name') . ': ' . $shownName
+                );
+                self::outall(
+                    ' | ' . _('File or path cannot be reached')
+                );
+                $recordState(
+                    $StorageNode->id,
+                    'failed',
+                    _('File or path cannot be reached')
+                );
+                continue;
+            }
+            // The file was a regular file for rule D. If it is not now, there
+            // is nothing to copy as a snapin.
+            if ($isSnapin && !is_file($realAdd)) {
+                $refuseSync(
+                    sprintf(
+                        _('The snapin file %s is not a regular file.'),
+                        $myFile
+                    ),
+                    $StorageNode->name,
+                    $StorageNode->id
+                );
+                continue;
+            }
+            // Rule C on this node's path text, before any connection. A sync
+            // item: fullPathRefusal() refuses a `..` in ftppath, and resolves
+            // `.` and `//` in the text. A snapin: snapinBaseRefusal() on the
+            // snapinpath.
+            if ($isSyncItem || $isSnapin) {
+                $reason = $isSnapin
+                    ? SyncPathRules::snapinBaseRefusal(
+                        (string)$StorageNode->{$pathField}
+                    )
+                    : SyncPathRules::fullPathRefusal(
+                        (string)$StorageNode->{$pathField},
+                        (string)$myFile
+                    );
+                if (null !== $reason) {
+                    $refuseSync($reason, $StorageNode->name, $StorageNode->id);
+                    continue;
+                }
+            }
+            $username = self::$FOGFTP->username = $nodeUser;
+            $password = self::$FOGFTP->password = $nodePass;
+            $ip = self::$FOGFTP->host = $StorageNode->ip;
+            $sizeurl = sprintf(
+                '%s://%s/fog/status/getsize.php',
+                'http',
+                // Bracket an IPv6 literal: URL host part. $ip stays bare
+                // because it is also the FTP host.
+                self::urlHost($ip)
+            );
+            $hashurl = sprintf(
+                '%s://%s/fog/status/gethash.php',
+                'http',
+                self::urlHost($ip)
+            );
+            $nodename = $StorageNode->name;
+            // This target node's own ftp port (0 = FOG_FTP_PORT, then 21).
+            // $StorageNode is a router row, not a StorageNode, so the static
+            // resolver is used. The lftp call below dials the same port.
+            $ftpPort = StorageNode::resolveFtpPort($StorageNode->ftpport ?? 0);
+            if (!self::$FOGFTP->connect('', $ftpPort)) {
+                // A refused login used to be reported as "Cannot connect",
+                // which points at the network when the cause is nearly always
+                // a stale password for this node. Each master keeps its own
+                // copy of every peer's credential and nothing syncs them, so
+                // say which of the two actually failed.
+                if (self::$FOGFTP->lastFailure() === 'login') {
+                    self::outall(
+                        ' * ' . sprintf(
+                            _('FTP login rejected by %1$s for user %2$s'),
+                            $nodename,
+                            $username
+                        )
+                    );
+                    self::outall(
+                        ' | ' . _('Check the password stored for this node')
+                    );
+                    $recordState(
+                        $StorageNode->id,
+                        'failed',
+                        // The stored message omits the FTP user name: the
+                        // Overview shows it to anyone with syncpath.view.
+                        sprintf(_('FTP login rejected by %s'), $nodename)
+                    );
+                } else {
+                    self::outall(
+                        ' * ' . sprintf(_('Cannot connect to %s'), $nodename)
+                    );
+                    $recordState(
+                        $StorageNode->id,
+                        'failed',
+                        sprintf(_('Cannot connect to %s'), $nodename)
+                    );
+                }
+                continue;
+            }
+            // Rule C again, on the real path of this node's ftppath: the text
+            // above cannot see an ftppath that is a symlink (to / say). A
+            // link to a real store, /images -> /mnt/store/images, still
+            // syncs. Then rule E below the real path: a symlink in any folder
+            // of the path, or anywhere below it, skips the node, because lftp
+            // writes through it. A folder that cannot be listed skips the node
+            // too: what is in it is unknown.
+            // The same two rules run for a snapin: the real path of its
+            // snapinpath passes the base rule, and the file on the target is
+            // no symlink. A regular file there is fine (the third argument
+            // of hasSymlinkIn()).
+            $syncTargetDir = '';
+            if ($isSyncItem || $isSnapin) {
+                $reason = null;
+                $realBase = self::$FOGFTP->realDir(
+                    '/' . trim($StorageNode->{$pathField}, '/')
+                );
+                if (false === $realBase) {
+                    $reason = $isSnapin
+                        ? sprintf(
+                            _('The snapin path %s cannot be entered.'),
+                            $StorageNode->{$pathField}
+                        )
+                        : sprintf(
+                            _('The storage path %s cannot be entered.'),
+                            $StorageNode->{$pathField}
+                        );
+                } else {
+                    $reason = $isSnapin
+                        ? SyncPathRules::snapinBaseRefusal($realBase)
+                        : SyncPathRules::fullPathRefusal($realBase, $myFile);
+                }
+                if (null === $reason) {
+                    try {
+                        if (self::$FOGFTP->hasSymlinkIn(
+                            $realBase,
+                            $myFile,
+                            $isSnapin
+                        )) {
+                            $reason = $isSnapin
+                                ? sprintf(
+                                    _('The snapin file %s on the target is a symlink.'),
+                                    $myFile
+                                )
+                                : sprintf(
+                                    _('A folder in the path %s, or something below it, is a symlink.'),
+                                    $myFile
+                                );
+                        }
+                    } catch (\RuntimeException $e) {
+                        $reason = $e->getMessage();
+                    }
+                }
+                if (null !== $reason) {
+                    $refuseSync($reason, $nodename, $StorageNode->id);
+                    continue;
+                }
+                $syncTargetDir = rtrim((string)$realBase, '/') . '/';
+            }
+            $encpassword = urlencode($password);
+            $removeDir = '/' . trim($StorageNode->{$pathField}, '/') . '/';
+            // A sync item or snapin is compared and copied to the real path
+            // it was checked on, not the ftppath text.
+            if ($isSyncItem || $isSnapin) {
+                $removeDir = $syncTargetDir;
+            }
+            $removeFile = $myFile;
+            $limitmain = self::byteconvert($myStorageNode->bandwidth);
+            $limitsend = self::byteconvert($StorageNode->bandwidth);
+            $limitset = "";
+            if ($limitmain > 0) {
+                $limitset = "set net:limit-total-rate 0:$limitmain;";
+            }
+            if ($limitsend > 0) {
+                $limitset .= "set net:limit-total-rate 0:$limitsend;";
+            }
+            unset($limit);
+            $limit = $limitset;
+            unset($limitset, $remItem, $includeFile);
+            // The port is in the URL too: file_exists() and the hash_file()
+            // fallback open ftp:// streams that would otherwise dial 21.
+            // urlHost() brackets an IPv6 node address. $ip stays bare,
+            // because FOGFTP->host takes the plain address.
+            $ftpstart = "ftp://{$username}:{$encpassword}@"
+                . self::urlHost($ip) . ":{$ftpPort}";
+            // Both lists are reset per NODE, not per item. Neither branch
+            // below assigns unconditionally -- the remote one only fires
+            // when the file is already there, and the local one writes
+            // index 0 -- so without this they carry the previous node's
+            // listing into the next node's comparison, and on the very
+            // first replication of a file $remotefilescheck is never
+            // assigned at all. natcasesort() then gets null, which under
+            // PHP 8 stops the transfer dead before a single byte moves:
+            // the daemon's last log line is the item name and nothing
+            // says why. dev-branch resets $remotefilescheck here for the
+            // same reason; the 2018 rework of this method (49c1c87a9)
+            // dropped it on this line.
+            $localfilescheck = [];
+            $remotefilescheck = [];
+            // True when the item is one file (a snapin): its hash key has no
+            // file part below the item.
+            $singleFile = false;
+            // A sync item is always a folder (rule D above), so it never
+            // takes the single-file branch.
+            // A snapin lists and sends the real path that rule D checked,
+            // not the joined text.
+            $srcAdd = $isSnapin ? $realAdd : $myAdd;
+            if (!$isSyncItem && is_file($srcAdd)) {
+                $singleFile = true;
+                $remItem = dirname("{$removeDir}{$removeFile}");
+                // $path is the MASTER's folder: it strips the local names
+                // and builds the local file name below. The target's folder
+                // is $remItem. They differ when the nodes' snapin paths do,
+                // and the old $path = $remItem then matched no local name
+                // and read the target's file as the local one, so the file
+                // was deleted and sent again on every pass.
+                $path = dirname($srcAdd);
+                $removeFile = basename($removeFile);
+                $opts = '-R -i';
+                $includeFile = basename($myFile);
+                // lftp reads -i as an unanchored regex, so the bare name
+                // would also send every file whose name contains it. A snapin
+                // gets the whole name, with each regex metacharacter escaped.
+                if ($isSnapin) {
+                    $includeFile = '^' . preg_replace(
+                        '/[.\[\](){}*+?|^$\\\\]/',
+                        '\\\\$0',
+                        $includeFile
+                    ) . '$';
+                }
+                if (!$myAddItem) {
+                    $myAddItem = dirname($srcAdd);
+                }
+                $localfilescheck[0] = $srcAdd;
+                if (file_exists($ftpstart.$remItem.'/'.$removeFile)) {
+                    $remotefilescheck[0] = $remItem . '/' . $removeFile;
+                }
+            } elseif (!$isSnapin && is_dir($myAdd)) {
+                // A snapin is a regular file (rule D), so it never takes
+                // this branch.
+                $remItem = "{$removeDir}{$removeFile}";
+                $path = realpath($myAdd);
+                // A sync item lists and sends the real path that rule D
+                // checked, not a path that resolves again. Residual: a folder
+                // of that real path that is swapped for a symlink after the
+                // check, and before lftp reads it, is still followed, and
+                // lftp runs as the storage account (#2366), so it reads only
+                // what that account can. Closing the swap needs an open by
+                // folder handle, which lftp does not take.
+                if ($isSyncItem) {
+                    $path = $realAdd;
+                }
+                // A sync item lists hidden files and leaves out a symlink and
+                // what the lftp options below exclude, so the compare and
+                // the transfer agree. The glob never matches a dotfile.
+                // Images and snapins keep the glob and the plain listing.
+                if ($isSyncItem) {
+                    $localfilescheck = self::syncLocalFiles($path);
+                } else {
+                    $localfilescheck = self::globrecursive(
+                        "$path/**{,.}*[!.,!..]",
+                        GLOB_BRACE
+                    );
+                }
+                $remotefilescheck = self::$FOGFTP->listrecursive(
+                    $remItem,
+                    $isSyncItem
+                );
+                $opts = '-R';
+                $includeFile = '';
+                if (!$myAddItem) {
+                    $myAddItem = $isSyncItem ? $realAdd : $myAdd;
+                }
+            }
+            foreach ($localfilescheck as $lin => &$lfn) {
+                $localfilescheck[$lin] = str_replace("$path/", "", $lfn);
+                unset($lfn, $lin);
+            }
+            @natcasesort($localfilescheck);
+            foreach ($remotefilescheck as $rin => &$rfn) {
+                $remotefilescheck[$rin] = str_replace("$remItem/", "", $rfn);
+                unset($rfn, $rin);
+            }
+            @natcasesort($remotefilescheck);
+            $filescheck = $unique(self::fastmerge($localfilescheck, $remotefilescheck));
+            $testavail = -1;
+            $testavail = array_filter(
+                self::$FOGURLRequests->isAvailable($ip, 1, 80, 'tcp')
+            );
+            $avail = true;
+            if (!$testavail) {
+                $avail = false;
+            }
+            $testavail = array_shift($testavail);
+            $allsynced = true;
+            // Set once the target is marked as repairing in this cycle
+            // (IMAGEVERIFYREPAIR), so a copy that deletes three files adds
+            // one attempt, not three.
+            $repairMarkedThisCycle = false;
+            // True when a file is missing on the target or differs, so lftp
+            // must run. An unconfirmed file clears $allsynced but needs no
+            // transfer: its size matches and lftp would skip it.
+            $transfer = false;
+            // Files that matched in size and in the compared part only.
+            $unconfirmedCount = 0;
+            foreach ($filescheck as $j => &$filename) {
+                $filesequal = false;
+                // True when the hashes agree but only a part of the file was
+                // compared. The file stays, and the log says so. Reset for
+                // every file, so a size mismatch never reads the last file's.
+                $unconfirmed = false;
+                $lindex = array_search($filename, $localfilescheck);
+                $rindex = array_search($filename, $remotefilescheck);
+                $localfilename = sprintf('%s/%s', $path, $filename);
+                $remotefilename = sprintf('%s/%s', $remItem, $filename);
+                // The key of the target's hash row. FileHashCache owns the
+                // text, so the target's own ImageVerify stores the row under
+                // the same one.
+                $remoteKey = $singleFile
+                    ? FileHashCache::remoteKey($removeDir, $myFile)
+                    : FileHashCache::remoteKey($removeDir, $myFile, $filename);
+                if (!is_int($rindex)) {
+                    $allsynced = false;
+                    $transfer = true;
+                    self::outall(
+                        '  # '
+                        . $shownName
+                        . ': '
+                        . _('File does not exist')
+                        . ' '
+                        . $filename
+                        . '(' . $nodename . ')'
+                    );
+                    // The copy on the target is incomplete: Pending is the
+                    // true state until the transfer is verified, so it is
+                    // marked before the transfer starts (IMAGEVERIFYREPAIR,
+                    // #2429). Once for the target in a cycle. Off: as before.
+                    if ($repairOn) {
+                        self::_markImageRepairing(
+                            $Obj,
+                            $StorageNode->id,
+                            $repairMarkedThisCycle,
+                            $StorageNode->name
+                        );
+                    }
+                    continue;
+                } elseif (!is_int($lindex)) {
+                    if (!$deleteTargetOnlyFiles) {
+                        // A file that exists only on the target stays in
+                        // place (#2322). A same-named file is still replaced
+                        // by the source copy. There is nothing local to
+                        // compare, so skip the rest.
+                        self::outall(
+                            sprintf(
+                                '  # %s: %s',
+                                $shownName,
+                                sprintf(
+                                    _('File exists only on the target, keeping it: %s on %s'),
+                                    $filename,
+                                    $nodename
+                                )
+                            )
+                        );
+                        continue;
+                    }
+                    self::outall(
+                        '  # '
+                        . $shownName
+                        . ': '
+                        . _('File does not exist on master node, deleting')
+                        . ' '
+                        . $filename
+                        . ' on '
+                        . $nodename
+                    );
+                    // Mark before the delete (IMAGEVERIFYREPAIR): between the
+                    // delete and a later mark the row would still say
+                    // Verified while the file is gone.
+                    if ($repairOn) {
+                        self::_markImageRepairing(
+                            $Obj,
+                            $StorageNode->id,
+                            $repairMarkedThisCycle,
+                            $StorageNode->name
+                        );
+                    } else {
+                        self::_markImageDue($objType, $Obj, $StorageNode->id);
+                    }
+                    self::$FOGFTP->delete($remotefilename);
+                    // The cached hash described the file just deleted.
+                    FileHashCache::forget($StorageNode->id, $remoteKey);
+                }
+                $localsize = self::getFilesize($localfilename);
+                $remotesize = null;
+                if ($avail) {
+                    $rsize = self::$FOGURLRequests->process(
+                        $sizeurl,
+                        'POST',
+                        ['file' => base64_encode($remotefilename)]
+                    );
+                    $rsize = trim((string)array_shift($rsize));
+                    // getsize.php answers with the size as text. is_int()
+                    // never matched a response body, so this answer was
+                    // never used and every size came from the FTP listing.
+                    if (ctype_digit($rsize)) {
+                        $remotesize = (int)$rsize;
+                    } else {
+                        // we should re-try HTTPS because we don't know about the storage node setup
+                        // and letting curl follow the redirect doesn't work for POST requests
+                        $sizeurl = sprintf(
+                            '%s://%s/fog/status/getsize.php',
+                            'https',
+                            self::urlHost($ip)
+                        );
+                        $rsize = self::$FOGURLRequests->process(
+                            $sizeurl,
+                            'POST',
+                            ['file' => base64_encode($remotefilename)]
+                        );
+                        $rsize = trim((string)array_shift($rsize));
+                        if (ctype_digit($rsize)) {
+                            $remotesize = (int)$rsize;
+                        }
+                    }
+                }
+                if (is_null($remotesize)) {
+                    $remotesize = self::$FOGFTP->size($remotefilename);
+                }
+                if ($localsize == $remotesize) {
+                    // #2429: compare the whole file, not only its first and
+                    // last 10 MiB. The master's own service-side cache gives
+                    // the full sha256 of the local file. The target's row is
+                    // FRESH when the size and the mtime it recorded are the
+                    // target file's now: the target node's FOGImageVerify
+                    // hashed that file, and the FTP mdtm is its mtime now.
+                    // A fresh row decides the compare. Without one, the
+                    // partial compare below is only a quick filter.
+                    // The target's row is looked up first, and the local file
+                    // is hashed in full only when the row can decide: a
+                    // snapin or a sync file has no row and never pays for a
+                    // whole-file hash. The key is normalized by lookup(), the
+                    // same way the node's own service keys the row.
+                    $localfull = null;
+                    $fresh = false;
+                    $remoterow = FileHashCache::lookup(
+                        $StorageNode->id,
+                        $remoteKey
+                    );
+                    if (null !== $remoterow
+                        && $remoterow['size'] == $remotesize
+                    ) {
+                        $mdtm = self::$FOGFTP->mdtm($remotefilename);
+                        if (is_int($mdtm)
+                            && $mdtm > 0
+                            && $remoterow['mtime'] == $mdtm
+                        ) {
+                            $realLocal = realpath($localfilename);
+                            if (false !== $realLocal) {
+                                // The master's row is keyed by the ftppath
+                                // text of the file, as its own ImageVerify
+                                // keys it, not by the real path: with a
+                                // symlinked ftppath the two differ and the
+                                // file would be hashed and stored twice.
+                                // Only an item folder has that text; a single
+                                // file keeps its real path.
+                                $localkey = null;
+                                if (!$isSyncItem && !$isSnapin && is_dir($myAdd)) {
+                                    $localkey = FileHashCache::normalizePath(
+                                        $myAdd . '/' . $filename
+                                    );
+                                }
+                                $localfull = FileHashCache::hashFor(
+                                    $myStorageNodeID,
+                                    $realLocal,
+                                    false,
+                                    $localkey
+                                );
+                            }
+                            $fresh = null !== $localfull;
+                        }
+                    }
+                    // The partial hash covers the whole file below 10 MiB.
+                    $partialIsFull = $localsize < 10485760;
+                    $remotehash = null;
+                    if ($fresh) {
+                        $localhash = $localfull['sha256'];
+                        $remotehash = $remoterow['sha256'];
+                    } else {
+                        $localhash = self::getHash($localfilename);
+                    }
+                    if (!$fresh && $avail) {
+                        $rhash = self::$FOGURLRequests->process(
+                            $hashurl,
+                            'POST',
+                            ['file' => base64_encode($remotefilename)]
+                        );
+                        $rhash = array_shift($rhash);
+                        if (is_string($rhash) && strlen($rhash) == 64) {
+                            $remotehash = $rhash;
+                        } else {
+                            // we should re-try HTTPS because we don't know about the storage node setup
+                            // and letting curl follow the redirect doesn't work for POST requests
+                            $hashurl = sprintf(
+                                '%s://%s/fog/status/gethash.php',
+                                'https',
+                                self::urlHost($ip)
+                            );
+                            $rhash = self::$FOGURLRequests->process(
+                                $hashurl,
+                                'POST',
+                                ['file' => base64_encode($remotefilename)]
+                            );
+                            $rhash = array_shift($rhash);
+                            if (is_string($rhash) && strlen($rhash) == 64) {
+                                $remotehash = $rhash;
+                            }
+                        }
+                    }
+                    if (is_null($remotehash)) {
+                        if ($partialIsFull) {
+                            $remotehash = hash_file('sha256', $ftpstart.$remotefilename);
+                        } else {
+                            // No hash came back for a file larger than the
+                            // partial compare covers. It used to count as
+                            // equal. Nothing was compared, so it is logged
+                            // as unconfirmed and left in place.
+                            $unconfirmed = true;
+                        }
+                    }
+                    if ($localhash == $remotehash && !$unconfirmed) {
+                        // A whole-file hash decided it, or the partial hash
+                        // covers the whole file. Otherwise only a part of the
+                        // file matched.
+                        if ($fresh || $partialIsFull) {
+                            $filesequal = true;
+                        } else {
+                            $unconfirmed = true;
+                        }
+                    } elseif (!$unconfirmed) {
+                        $errorMsg = '  # '
+                            . $shownName
+                            . ':'
+                            . ' '
+                            . _('File hash mismatch')
+                            . ' - '
+                            . $filename
+                            . ': '
+                            . $localhash
+                            . ' != '
+                            . $remotehash;
+                    }
+                } else {
+                    $errorMsg = '  # '
+                        . $shownName
+                        . ':'
+                        . ' '
+                        . _('File size mismatch')
+                        . ' - '
+                        . $filename
+                        . ': '
+                        . $localsize
+                        . ' != '
+                        . $remotesize;
+                }
+                if ($unconfirmed) {
+                    // Do not claim the file is equal, and do not copy it
+                    // again: the size matches and the compared part matches.
+                    // The item is not "All files synced" either (R8); one
+                    // summary line after the loop says how many.
+                    $allsynced = false;
+                    $unconfirmedCount++;
+                    continue;
+                }
+                if ($filesequal) {
+                    self::outall(
+                        ' | ' . $shownName . ': ' . _('No need to sync')
+                        . ' ' . $filename . ' ' . _('file to')
+                        . ' ' . $nodename
+                    );
+                    continue;
+                }
+                self::outall($errorMsg);
+                $allsynced = false;
+                $transfer = true;
+                self::outall(
+                    ' | ' . _('Deleting remote file') . ': '
+                    . $filename
+                );
+                // An image on the target is due for a check now, not at the
+                // next full pass. A snapin or a sync file has no
+                // verification row: its row is only forgotten, and the next
+                // full pass hashes it again. That wait is accepted. The mark
+                // comes before the delete (IMAGEVERIFYREPAIR): the row must
+                // not say Verified while the file is gone.
+                if ($repairOn) {
+                    self::_markImageRepairing(
+                        $Obj,
+                        $StorageNode->id,
+                        $repairMarkedThisCycle,
+                        $StorageNode->name
+                    );
+                } else {
+                    self::_markImageDue($objType, $Obj, $StorageNode->id);
+                }
+                self::$FOGFTP->delete($remotefilename);
+                // The recopy brings a new file. A row of the old one would
+                // keep describing it (a same size and mtime would pass the
+                // freshness test), so the next compare would use a stale
+                // hash and delete the new copy again.
+                FileHashCache::forget($StorageNode->id, $remoteKey);
+                unset($filename);
+            }
+            $unconfirmedText = '';
+            if ($unconfirmedCount > 0) {
+                $unconfirmedText = sprintf(
+                    ngettext(
+                        '%1$d file not yet confirmed by a full hash on %2$s',
+                        '%1$d files not yet confirmed by a full hash on %2$s',
+                        $unconfirmedCount
+                    ),
+                    $unconfirmedCount,
+                    $nodename
+                );
+                self::outall(
+                    ' | ' . $shownName . ': ' . $unconfirmedText
+                );
+            }
+            if (!$transfer) {
+                // Nothing to copy. "All files synced" is true only when no
+                // file was left unconfirmed.
+                if ($allsynced) {
+                    self::outall(
+                        ' * ' . _('All files synced for this item')
+                    );
+                    $recordState($StorageNode->id, 'insync');
+                } else {
+                    // Only an unconfirmed file gets here with no transfer:
+                    // the sizes match and the full hash is not known yet.
+                    $recordState(
+                        $StorageNode->id,
+                        'pending',
+                        $unconfirmedText
+                    );
+                }
+                continue;
+            }
+            $logname = self::_transferLogName(
+                empty($this->transferLogPath) ?
+                static::$log :
+                $this->transferLogPath,
+                $objType,
+                $name,
+                $nodename
+            );
+            if (!$i) {
+                self::outall(
+                    ' * ' . _('Starting Sync Actions')
+                );
+            }
+            $this->killTasking(
+                $i,
+                $itemType,
+                $procKey
+            );
+            /**
+             * GHSA-2hqx-5ffg-w4c3: this used to build one shell string and
+             * hand it to proc_open(), which runs it through `/bin/sh -c`.
+             * The storage node's ftpUser, ftpPass and ip went in raw --
+             * `-u {$username},'{$password}' $ip` -- so a single quote in the
+             * password, or anything at all in the username or ip, escaped
+             * into the shell and executed as root, the uid this daemon runs
+             * under. RBAC gates who may edit a storage node on this branch,
+             * but that only raises the bar to reach the primitive; it does
+             * not remove it.
+             *
+             * The argv is built as an ARRAY instead, so proc_open() execs
+             * lftp directly and no shell ever parses these values. That
+             * removes the class of bug rather than escaping this instance.
+             *
+             * The paths still need quoting, but for lftp's own script
+             * parser -- see _lftpQuote(). The previous code called
+             * escapeshellarg(), stripped the single quotes it had just added
+             * and re-wrapped the result in double quotes, which threw the
+             * escaping away and left `$`, backtick and backslash live again.
+             * $logname keeps its bare form now, which also stops wlog()
+             * creating transfer logs with literal double quotes in the name.
+             */
+            // The commands go to lftp on stdin (#2392). lftp ends a command
+            // at a newline even inside double quotes, so a value with one
+            // would run an injected lftp command (as root before #2366, as
+            // the storage account now). _lftpQuote() therefore refuses a
+            // control character. Any item kind can reach this (an image name
+            // sits in $logname), so a refusal skips the node.
+            try {
+                $script = 'set xfer:log 1; set xfer:log-file '
+                    . self::_lftpQuote($logname) . ';';
+                $script .= "set ftp:list-options -a;set net:max-retries ";
+                $script .= "10;set net:timeout 30;$limit mirror -c --parallel=20 ";
+                $script .= "$opts ";
+                if (!empty($includeFile)) {
+                    $script .= self::_lftpQuote($includeFile) . ' ';
+                }
+                // The --exclude is SyncPath::EXCLUDED_REGEX, which the
+                // listings of a sync item skip too.
+                $script .= "--ignore-time -vvv --exclude \".srvprivate\" ";
+                // A sync item or a snapin never copies a symlink. The master's
+                // ssl/CA holds links into /opt/fog/pki. A sync item also
+                // leaves out a key file. The options are fixed text, never
+                // built from item data.
+                if ($isSyncItem || $isSnapin) {
+                    $script .= '--no-symlinks ';
+                }
+                if ($isSyncItem) {
+                    $script .= '--exclude-glob '
+                        . self::_lftpQuote('*' . SyncPath::EXCLUDED_SUFFIX) . ' ';
+                }
+                $script .= self::_lftpQuote($myAddItem)
+                    . ' '
+                    . self::_lftpQuote($remItem)
+                    . ';';
+                $script .= 'exit';
+                // #2392: the login goes to lftp on stdin, not on its argv.
+                // Any local user can read /proc/<pid>/cmdline, so a
+                // credential in argv shows to every account on the server
+                // for the length of the transfer. A pipe is private to the
+                // two processes. The environment is not an option, because
+                // #2398 replaces it with a clean set. A file would put the
+                // credential on disk. lftp splits -u at the FIRST comma, so
+                // a comma in the password is safe; user and password are
+                // quoted together as one word for lftp's parser.
+                $stdin = 'open -u '
+                    . self::_lftpQuote("{$username},{$password}")
+                    . ' -p ' . (int)$ftpPort . ' '
+                    . self::_lftpQuote($ip) . "\n"
+                    . $script . "\n";
+            } catch (\InvalidArgumentException $e) {
+                // The value has a control character, so print it escaped.
+                self::outall(
+                    ' * ' . sprintf(
+                        _('Not syncing %1$s %2$s to %3$s: %4$s'),
+                        $objType,
+                        $shownName,
+                        $nodename,
+                        $e->getMessage()
+                    )
+                );
+                $recordState($StorageNode->id, 'refused', $e->getMessage());
+                continue;
+            }
+            // Rule D again, just before lftp starts. The compare loop above
+            // can take a long time, and the storage account owns this tree on
+            // the master, so a folder of the checked path could have been
+            // swapped for a symlink since. lftp would follow it, as the
+            // storage account (#2366). This narrows that window; it cannot
+            // close it. The cache is cleared first: a swap by the storage
+            // account does not clear it, and the cached answer would still
+            // match. A snapin is also still a regular file.
+            if ($isSyncItem || $isSnapin) {
+                clearstatcache(true);
+                if ($isSnapin
+                    ? (realpath($myAdd) !== $realAdd || !is_file($realAdd))
+                    : realpath($myAddItem) !== $myAddItem
+                ) {
+                    // No node in the log line, as before; the state is for
+                    // this node only, because the loop goes on with the next.
+                    $refuseSync($symlinkReason, null, $StorageNode->id);
+                    continue;
+                }
+            }
+            // The port was never passed here, so replication always dialed
+            // port 21 while FOGFTP::connect() -- the other half of the same
+            // replication pass -- honored the setting. A node with vsftpd
+            // moved off 21 failed to replicate. $ftpPort is the target
+            // node's own port (else FOG_FTP_PORT, else 21), resolved above
+            // for the FOGFTP connect, so both halves dial the same port.
+            // #2366: lftp runs as the storage account, not as root. That
+            // account owns the image and snapin trees, so it can swap a
+            // folder for a symlink after the checks above. A root lftp would
+            // follow the link and upload any file on this server. As the
+            // account, lftp cannot read what the account cannot read.
+            // setpriv execs in place, so the tracked pid is still lftp's.
+            // The account and setpriv are checked at the top of this method,
+            // before any remote delete: there is no fallback to root.
+            $cmd = [
+                $setpriv,
+                '--reuid=' . $runAs['uid'],
+                '--regid=' . $runAs['gid'],
+                '--init-groups',
+                '--',
+                'lftp'
+            ];
+            // The log shows the commands lftp reads from stdin, with the
+            // password redacted. The text in $stdin is never logged.
+            self::outall(
+                " | CMD: $setpriv --reuid={$runAs['uid']} --regid={$runAs['gid']}"
+                . " --init-groups -- lftp (commands on stdin:"
+                . " open -u $username,[redacted] -p $ftpPort $ip;"
+                . " $script)"
+            );
+            unset($includeFile, $remItem, $myAddItem);
+            $started = $this->startTasking(
+                $cmd,
+                $logname,
+                $i,
+                $itemType,
+                $procKey,
+                $runAs,
+                $stdin
+            );
+            unset($stdin);
+            if (false === $started) {
+                // One line per cause of the refusal (see startTasking()).
+                if (self::START_FAILED_LAUNCH === $this->startFailure) {
+                    $why = _('Not syncing %1$s %2$s to %3$s: lftp could not be started.');
+                } elseif (self::START_FAILED_STDIN === $this->startFailure) {
+                    $why = _('Not syncing %1$s %2$s to %3$s: lftp did not accept its commands.');
+                } else {
+                    $why = _('Not syncing %1$s %2$s to %3$s: cannot give the transfer log to the storage account.');
+                }
+                self::outall(
+                    ' * ' . sprintf(
+                        $why,
+                        $objType,
+                        $shownName,
+                        $nodename
+                    )
+                );
+                $recordState(
+                    $StorageNode->id,
+                    'failed',
+                    sprintf($why, $objType, $shownName, $nodename)
+                );
+                continue;
+            }
+            self::outall(
+                ' * '
+                . _('Started sync for')
+                . ' '
+                . $objType
+                . ' '
+                . $shownName
+                . ' - '
+                . print_r($this->procRef[$itemType][$procKey][$i], true)
+            );
+            // lftp runs in the background and this pass does not wait for
+            // it: "copying" means the copy started, never that it finished.
+            // The next pass compares again and says insync, or starts the
+            // copy again.
+            $recordState($StorageNode->id, 'copying');
+            unset($StorageNode);
+        }
+    }
+    /**
+     * Writes the live pin of this machine's web key to each master record it
+     * serves (ADR 0046, step 2). See MasterPin. A failure is logged and never
+     * ends the cycle.
+     *
+     * @param array $StorageNodes The master records checkIfNodeMaster() found.
+     *
+     * @return void
+     */
+    protected function pinOwnMasters(array $StorageNodes)
+    {
+        try {
+            // MasterPin::defaultIo() logs through FOGService::outall().
+            MasterPin::refresh($StorageNodes);
+        } catch (\Throwable $e) {
+            static::outall(
+                ' * ' . sprintf(
+                    _('Could not record the pin of this master: %s'),
+                    addcslashes($e->getMessage(), "\0..\37\177")
+                )
+            );
+        }
+    }
+    /**
+     * The nodes of a group that pull an image over HTTPS (ADR 0046, step 2).
+     * The group-to-node pass pushes nothing to them over FTP.
+     *
+     * @param int    $groupID The storage group.
+     * @param object $Obj     The item of the pass.
+     *
+     * @return array node ids; empty for an item that is not an image
+     */
+    protected function pullingNodeIDs($groupID, $Obj)
+    {
+        if ('Image' !== self::shortName($Obj)) {
+            return [];
+        }
+        $ids = [];
+        foreach ((array)Route::getIds(
+            'storagenode',
+            [
+                'storagegroupID' => $groupID,
+                'isEnabled' => 1,
+                'pullHttps' => 1
+            ]
+        ) as $id) {
+            if ((new StorageNode($id))->pullsImageOverHttps($Obj)) {
+                $ids[] = (int)$id;
+            }
+        }
+        return $ids;
+    }
+    /**
+     * The image pull pass of this machine (ADR 0046, step 2): every record
+     * here that is not a master and has pullHttps = 1 pulls its group's
+     * eligible images over HTTPS. It obeys SYNCREPLICATORIMAGESENABLED like
+     * the image push; a missing row is on. The writer runs as the storage
+     * account through setpriv, as the lftp push does (#2366).
+     *
+     * @return void
+     */
+    protected function imagePullPass()
+    {
+        $kindOn = self::getSetting('SYNCREPLICATORIMAGESENABLED');
+        if (null !== $kindOn && (int)$kindOn < 1) {
+            return;
+        }
+        try {
+            $nodes = ImagePull::localPullNodes();
+            if (!$nodes) {
+                return;
+            }
+            $runAs = static::_runAsAccount();
+            // The installed imagepull.php, beside the daemon's own script.
+            $self = realpath((string)($_SERVER['SCRIPT_FILENAME'] ?? ''));
+            $script = false === $self ? '' : dirname($self) . '/imagepull.php';
+            $script = '' !== $script && !is_link($script) && is_file($script)
+                ? $script
+                : null;
+            (new ImagePull(
+                $runAs,
+                static::_setprivPath(),
+                $runAs ? static::_runAsEnv($runAs) : [],
+                $script,
+                function ($line) {
+                    static::outall($line);
+                }
+            ))->run($nodes);
+        } catch (\Throwable $e) {
+            // A failed pull pass must not end the daemon child.
+            static::outall(
+                ' * ' . sprintf(
+                    _('The image pull pass stopped: %s'),
+                    addcslashes($e->getMessage(), "\0..\37\177")
+                )
+            );
+        }
+    }
+    /**
+     * The refusal line when a transfer cannot run as the storage account
+     * (#2366): no account, an account that is root, or no setpriv. The
+     * replicator's push and the image pull (ADR 0046, step 2) both use it.
+     *
+     * The account name goes into the line, so a report from the field shows
+     * which name the lookup failed on (forum 18350).
+     *
+     * @param array|null  $runAs     _runAsAccount()
+     * @param string|null $setpriv   _setprivPath()
+     * @param string      $objType   Image, Snapin or SyncPath
+     * @param string      $shownName The item name, escaped
+     *
+     * @return string the line; '' when the transfer may run
+     */
+    public static function runAsRefusal($runAs, $setpriv, $objType, $shownName)
+    {
+        if (!$runAs) {
+            $format = _('Not syncing %1$s %2$s: cannot run as the storage account, because the storage account "%3$s" does not exist on this server.');
+        } elseif (0 === (int)$runAs['uid'] || 0 === (int)$runAs['gid']) {
+            $format = _('Not syncing %1$s %2$s: cannot run as the storage account, because the storage account is root.');
+        } elseif (!$setpriv) {
+            $format = _('Not syncing %1$s %2$s: cannot run as the storage account, because the setpriv command is not installed.');
+        } else {
+            return '';
+        }
+        $name = addcslashes(
+            defined('STORAGE_FTP_USERNAME') ? (string)STORAGE_FTP_USERNAME : '',
+            "\0..\37\177"
+        );
+        return sprintf($format, $objType, $shownName, $name);
+    }
+    /**
+     * Looks up the account the replication lftp runs as (#2366).
+     *
+     * The storage account is STORAGE_FTP_USERNAME. The lookup is made at
+     * each launch, so an account added or removed takes effect at once.
+     *
+     * @return array|null ['uid', 'gid', 'name', 'dir'], or null when there is
+     *                    no such account. The caller refuses uid or gid 0.
+     */
+    protected static function _runAsAccount()
+    {
+        // An undefined or empty name finds no account: posix_getpwnam('')
+        // is false, so those cases refuse the transfer like a missing user.
+        $pw = defined('STORAGE_FTP_USERNAME')
+            ? posix_getpwnam(STORAGE_FTP_USERNAME)
+            : false;
+        if (!$pw) {
+            return null;
+        }
+        return [
+            'uid' => (int)$pw['uid'],
+            'gid' => (int)$pw['gid'],
+            'name' => $pw['name'],
+            'dir' => $pw['dir']
+        ];
+    }
+    /**
+     * Finds setpriv, the command that drops root before lftp runs (#2366).
+     *
+     * A busybox setpriv is skipped. On Alpine /bin/setpriv is a link to
+     * busybox, and that applet has no --init-groups, so it would fail every
+     * transfer. The util-linux one lives in /usr/bin. The installer's
+     * findSetpriv() in lib/common/functions.sh keeps the same list and skip;
+     * change both together.
+     *
+     * @param array|null $candidates the paths to try; null for the system's.
+     *
+     * @return string|null the full path, or null when none is usable.
+     */
+    protected static function _setprivPath($candidates = null)
+    {
+        if (null === $candidates) {
+            $candidates = [
+                '/usr/bin/setpriv',
+                '/usr/sbin/setpriv',
+                '/bin/setpriv',
+                '/sbin/setpriv'
+            ];
+        }
+        foreach ($candidates as $path) {
+            if (!is_executable($path)) {
+                continue;
+            }
+            if ('busybox' === basename((string)realpath($path))) {
+                continue;
+            }
+            return $path;
+        }
+        return null;
+    }
+    /**
+     * The clean environment of a command that runs as the storage account
+     * (#2366). The daemon's own environment is root's and must not reach the
+     * command. This replaces setpriv --reset-env, which EL8's util-linux 2.32
+     * lacks. The lftp of startTasking() and chunk-index.php (#2487) both run
+     * with it, so the two cannot drift apart.
+     *
+     * @param array $runAs ['uid', 'gid', 'name', 'dir'], from _runAsAccount().
+     *
+     * @return array
+     */
+    protected static function _runAsEnv(array $runAs)
+    {
+        return [
+            'HOME' => (string)$runAs['dir'],
+            'USER' => (string)$runAs['name'],
+            'LOGNAME' => (string)$runAs['name'],
+            'PATH' => '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'LANG' => 'C'
+        ];
+    }
+    /**
+     * Names one item's transfer log: <log>.<item>.transfer.<node>.log.
+     *
+     * FOGSyncReplicator runs sync paths, snapins and images in one process,
+     * so its name also carries the kind: a sync path and a snapin with the
+     * same name must not share one log. Images keep the old name, because
+     * their pass names its transfer logs after fogreplicator.log (the
+     * transferLog descriptor key). The Log Viewer reads both forms.
+     *
+     * @param string $log      the service log file name, e.g. fogreplicator.log
+     * @param string $objType  the item's short class name
+     * @param string $name     the item name
+     * @param string $nodename the target node name
+     *
+     * @return string
+     */
+    protected static function _transferLogName($log, $objType, $name, $nodename)
+    {
+        return rtrim(substr($log, 0, -4), '.')
+            . ('Image' === $objType ? '' : '.' . strtolower($objType))
+            . '.' . basename($name)
+            . '.transfer.' . $nodename . '.log';
+    }
+    /**
+     * Marks an image due for a check on a target node after a file of it was
+     * deleted there (#2429).
+     *
+     * The node's ImageVerify serves the mark on its next 60 second look, so
+     * the recopied file is hashed and compared without waiting for the full
+     * pass. A snapin or a sync item has no verification row, so it is left.
+     *
+     * @param string $objType The short class name of the item.
+     * @param object $Obj     The item the replicator handles.
+     * @param int    $nodeID  The target storage node.
+     *
+     * @return void
+     */
+    protected static function _markImageDue($objType, $Obj, $nodeID)
+    {
+        if ('Image' !== $objType) {
+            return;
+        }
+        (new ImageVerificationManager())->markDue(
+            (int)$Obj->get('id'),
+            (int)$nodeID
+        );
+    }
+    /**
+     * Marks a target copy as being repaired (IMAGEVERIFYREPAIR, #2429).
+     *
+     * The copy is Pending (so Require Verified refuses it while a file is
+     * gone) and its repair window opens. The caller marks before it deletes
+     * a file or starts a transfer, so the row never says Verified while a
+     * file is gone. The mark is once for the target in one cycle.
+     *
+     * Only a mark on a row at the image's current generation is a repair: it
+     * counts an attempt and writes image.repair.started. A row at an older
+     * generation (or none) is the distribution of a new capture, which every
+     * replica goes through: no attempt, no row (markRepairing() says which).
+     *
+     * @param object $Obj             The image the replicator handles.
+     * @param int    $nodeID          The target storage node.
+     * @param bool   $markedThisCycle Set true once the target is marked;
+     *                                a later call then does nothing.
+     * @param string $nodeName        The target's name, for the audit row.
+     *
+     * @return void
+     */
+    protected static function _markImageRepairing(
+        $Obj,
+        $nodeID,
+        &$markedThisCycle,
+        $nodeName
+    ) {
+        if ($markedThisCycle) {
+            return;
+        }
+        $markedThisCycle = true;
+        $repair = (new ImageVerificationManager())->markRepairing(
+            (int)$Obj->get('id'),
+            (int)$nodeID,
+            (int)$Obj->get('generation')
+        );
+        if (!$repair) {
+            return;
+        }
+        // One row for each target and cycle: the guard above lets the first
+        // mark through only (#2429, ADR 0021).
+        self::_auditImage(
+            Audit::IMAGE_REPAIR_STARTED,
+            Audit::SOURCE_REPLICATOR,
+            (int)$Obj->get('id'),
+            (string)$Obj->get('name'),
+            sprintf(
+                'Repair started on node %s',
+                self::_nodeLabel($nodeName, $nodeID)
+            )
+        );
+    }
+    /**
+     * One full FOGImageVerify pass interval, in seconds (#2429).
+     *
+     * IMAGEVERIFYSLEEPTIME, an hour by default (ImageVerify::$sleepdefault).
+     * The replicator reads it by name: its own static::$sleeptime is the
+     * replicator's setting, not the verify service's.
+     *
+     * @return int
+     */
+    protected static function _verifyPassSeconds()
+    {
+        return (int)self::getSetting('IMAGEVERIFYSLEEPTIME') ?: 3600;
+    }
+    /**
+     * How a node reads in an audit row: its name, or #id when it has none.
+     *
+     * @param string $nodeName The node's name.
+     * @param int    $nodeID   The node.
+     *
+     * @return string
+     */
+    protected static function _nodeLabel($nodeName, $nodeID)
+    {
+        return '' !== (string)$nodeName ? (string)$nodeName : '#' . (int)$nodeID;
+    }
+    /**
+     * Writes one image integrity row as the server itself (#2429, ADR 0021).
+     *
+     * The actor is Audit::MACHINE_ACTOR and the authSource names the service,
+     * as the VLAN rows of NetworkServiceRunner do. The text is untranslated
+     * (ADR 0021 Decision 5) and is bounded. A write that fails is not the
+     * work's failure: the log says it and the daemon goes on. A sink is a
+     * test's, and it is called outside the try, so its exception is seen.
+     *
+     * @param string $type       An Audit::IMAGE_* constant.
+     * @param string $authSource Audit::SOURCE_IMAGE_VERIFY or
+     *                           Audit::SOURCE_REPLICATOR.
+     * @param int    $imageID    The image.
+     * @param string $imageName  The image's name, for the label.
+     * @param string $text       What happened, untranslated.
+     * @param string $outcome    Audit::ALLOWED, or Audit::FAILED for a row
+     *                           that says something went wrong.
+     *
+     * @return void
+     */
+    protected static function _auditImage(
+        $type,
+        $authSource,
+        $imageID,
+        $imageName,
+        $text,
+        $outcome = Audit::ALLOWED
+    ) {
+        $row = [
+            'type' => $type,
+            'subjectType' => 'image',
+            'subjectID' => (int)$imageID,
+            'subjectLabel' => (string)$imageName,
+            'outcome' => $outcome,
+            'affectedCount' => 1,
+            'renderable' => 1,
+            'text' => substr((string)$text, 0, Audit::MAX_DETAIL),
+            'createdBy' => Audit::MACHINE_ACTOR,
+            'authSource' => $authSource
+        ];
+        if (null !== self::$auditSink) {
+            (self::$auditSink)($row);
+            return;
+        }
+        try {
+            Audit::record($row);
+        } catch (\Throwable $e) {
+            self::outall(
+                ' * The image audit row was not stored: ' . $e->getMessage()
+            );
+        }
+    }
+    /**
+     * Writes an image integrity row once for a condition (#2429).
+     *
+     * A condition the replicator meets every cycle (a source that is not
+     * verified, a target at the attempt cap) must not write a row every
+     * cycle. The key names the condition. _auditForget() clears it when the
+     * condition ends, so the next time it starts it is written again.
+     *
+     * @param string $key        The condition.
+     * @param string $type       An Audit::IMAGE_* constant.
+     * @param string $authSource Audit::SOURCE_IMAGE_VERIFY or
+     *                           Audit::SOURCE_REPLICATOR.
+     * @param int    $imageID    The image.
+     * @param string $imageName  The image's name, for the label.
+     * @param string $text       What happened, untranslated.
+     * @param string $outcome    See _auditImage().
+     *
+     * @return void
+     */
+    protected static function _auditImageOnce(
+        $key,
+        $type,
+        $authSource,
+        $imageID,
+        $imageName,
+        $text,
+        $outcome = Audit::ALLOWED
+    ) {
+        if (isset(self::$auditOnce[$key])) {
+            return;
+        }
+        self::$auditOnce[$key] = true;
+        self::_auditImage(
+            $type,
+            $authSource,
+            $imageID,
+            $imageName,
+            $text,
+            $outcome
+        );
+    }
+    /**
+     * Ends the conditions whose key starts with a prefix (_auditImageOnce()).
+     *
+     * @param string $prefix The start of the keys.
+     *
+     * @return void
+     */
+    protected static function _auditForget($prefix)
+    {
+        foreach (array_keys(self::$auditOnce) as $key) {
+            if (0 === strpos($key, $prefix)) {
+                unset(self::$auditOnce[$key]);
+            }
+        }
+    }
+    /**
+     * Is IMAGEVERIFYREPAIR on, for this item (#2429)?
+     *
+     * Only an Image has a verification row. A snapin or a sync item is never
+     * affected, whatever the setting says.
+     *
+     * @param string $objType The short class name of the item.
+     *
+     * @return bool
+     */
+    protected static function _repairEnabled($objType)
+    {
+        return 'Image' === $objType
+            && (int)self::getSetting('IMAGEVERIFYREPAIR') > 0;
+    }
+    /**
+     * Is this machine's own copy of an image Verified now (#2429)?
+     *
+     * The rule is the deploy policy's (DeployPolicy::nodeStates()), so a copy
+     * that deploys under Require Verified is a copy that replicates. Expired,
+     * Pending, Stale, Failed, Unavailable, never verified and no row all
+     * answer false.
+     *
+     * @param object $Obj    The image.
+     * @param int    $nodeID This machine's storage node.
+     *
+     * @return bool
+     */
+    protected static function _sourceVerified($Obj, $nodeID)
+    {
+        $states = DeployPolicy::nodeStates((int)$Obj->get('id'), [(int)$nodeID]);
+        return !empty($states[(int)$nodeID]['verified']);
+    }
+    /**
+     * Has a target used up its repair attempts at the image's generation?
+     *
+     * @param object $Obj    The image.
+     * @param int    $nodeID The target storage node.
+     *
+     * @return bool
+     */
+    protected static function _repairCapReached($Obj, $nodeID)
+    {
+        return (new ImageVerificationManager())->repairAttempts(
+            (int)$Obj->get('id'),
+            (int)$nodeID,
+            (int)$Obj->get('generation')
+        ) >= ImageVerificationManager::REPAIR_MAX_ATTEMPTS;
+    }
+    /**
+     * Is this machine's own copy of an image recorded as Failed (#2429)?
+     *
+     * The replicator treats its node as the source of truth. A copy that
+     * FOGImageVerify found corrupt must not be copied to the replicas, and a
+     * file it lacks must not be deleted from them. Only an Image has a row; a
+     * snapin or a sync item is never blocked. Only the stored state Failed at
+     * the image's current generation counts (ImageVerificationManager).
+     *
+     * @param string $objType The short class name of the item.
+     * @param object $Obj     The item the replicator handles.
+     * @param int    $nodeID  This machine's storage node.
+     *
+     * @return bool
+     */
+    protected static function _sourceFailed($objType, $Obj, $nodeID)
+    {
+        if ('Image' !== $objType) {
+            return false;
+        }
+        return (new ImageVerificationManager())->sourceFailed(
+            (int)$Obj->get('id'),
+            (int)$nodeID,
+            (int)$Obj->get('generation')
+        );
+    }
+    /**
+     * Quotes a value for lftp's own script parser.
+     *
+     * The replication script passed to `lftp -e` is parsed by lftp, not by
+     * a shell, so shell escaping is the wrong tool for it (and was actively
+     * harmful -- see replicate_items). lftp treats a double-quoted string as
+     * one word and honors backslash escapes inside it, so escaping the
+     * backslash and the double quote is sufficient to keep a path with
+     * spaces, quotes or metacharacters from splitting into extra lftp
+     * commands. Introduced with GHSA-2hqx-5ffg-w4c3.
+     *
+     * That is not enough for a newline. lftp splits its -e script at a
+     * newline even inside double quotes, so a value with one starts a new
+     * command, and `!cmd` runs a shell command as root. No escape of a
+     * newline survives lftp's parser, so a value with any control character
+     * (a newline, a carriage return, NUL, DEL) is refused, not quoted.
+     *
+     * @param string $value the value to quote
+     *
+     * @throws \InvalidArgumentException When the value has a control
+     *                                   character. The message does not
+     *                                   repeat the value.
+     *
+     * @return string
+     */
+    protected static function _lftpQuote($value)
+    {
+        // The same test as SyncPathRules::hasControlChar(). It stays a
+        // literal here because the tests lift this method alone.
+        if (1 === preg_match('/[\x00-\x1F\x7F]/', (string)$value)) {
+            throw new \InvalidArgumentException(
+                _('A value in the lftp command has a control character, so it is not sent.')
+            );
+        }
+        return '"'
+            . str_replace(
+                ['\\', '"'],
+                ['\\\\', '\\"'],
+                (string)$value
+            )
+            . '"';
+    }
+    /**
+     * Starts taskings
+     *
+     * @param string|array $cmd The command to start. An array is exec'd
+     *                          directly by proc_open() with no shell,
+     *                          which is how any command built from
+     *                          user-controlled values must be passed.
+     * @param string $logname  The name of the log to write to
+     * @param int    $index    The index to store tasking reference
+     * @param mixed  $itemType The type of the item
+     * @param mixed  $filename Filename extra
+     * @param mixed  $runAs    null, or the account the command runs as:
+     *                         ['uid', 'gid', 'name', 'dir']. The transfer
+     *                         log is given to it, and the command gets a
+     *                         clean environment (#2366).
+     *
+     * @param string|null $stdin null, or the text the command reads on stdin
+     *                         (#2392). It is written to the pipe after the
+     *                         start and never logged. replicateItems() sends
+     *                         the lftp login this way, so no credential is
+     *                         in the argv that /proc shows to every user.
+     *
+     * @return bool false when the transfer log cannot be given to the
+     *              account, the command cannot start (only when $stdin is
+     *              given), or the stdin text cannot be written, and
+     *              nothing was left running; true otherwise. The cause is
+     *              left in $startFailure, as one of the START_FAILED_*
+     *              constants.
+     */
+    public function startTasking(
+        $cmd,
+        $logname,
+        $index = 0,
+        $itemType = false,
+        $filename = false,
+        $runAs = null,
+        $stdin = null
+    ) {
+        if (isset($this->altLog)) {
+            $log = $this->altLog;
+        } else {
+            $log = static::$log;
+        }
+        // A caller reads the cause only after a false return, but a stale
+        // cause from an earlier call must never show.
+        $this->startFailure = '';
+        self::wlog(_('Task started'), $logname);
+        if (is_array($runAs)) {
+            // Root made the log, so the account cannot write it. Only this
+            // file changes owner: the log directory stays root's, so the
+            // account cannot plant a link there.
+            if (is_link($logname)
+                || !@chown($logname, (int)$runAs['uid'])
+                || !@chgrp($logname, (int)$runAs['gid'])
+            ) {
+                $this->startFailure = self::START_FAILED_LOG;
+                return false;
+            }
+        }
+        $descriptor = [
+            0 => ['pipe', 'r'],
+            2 => ['file', $log, 'a']
+        ];
+        // A command that runs as the account gets a clean environment
+        // (_runAsEnv()). null keeps the old behavior: the child inherits
+        // the daemon's.
+        $env = null;
+        if (is_array($runAs)) {
+            $env = self::_runAsEnv($runAs);
+        }
+        $proc = proc_open($cmd, $descriptor, $pipes, null, $env);
+        if (null !== $stdin && !is_resource($proc)) {
+            $this->startFailure = self::START_FAILED_LAUNCH;
+            return false;
+        }
+        if (null !== $stdin) {
+            // Write the whole text, then close, so the command sees EOF.
+            // fwrite() may take only part of it, so loop. A write that
+            // fails, or takes nothing, ends the command: it would wait on
+            // a login that never comes.
+            $sent = isset($pipes[0])
+                && $this->_writeAll($pipes[0], (string)$stdin);
+            if (isset($pipes[0]) && is_resource($pipes[0])) {
+                fclose($pipes[0]);
+            }
+            if (!$sent) {
+                proc_terminate($proc);
+                $this->_closePipes($pipes);
+                proc_close($proc);
+                $this->startFailure = self::START_FAILED_STDIN;
+                return false;
+            }
+        }
+        if ($itemType === false) {
+            $this->procRef[$index] = $proc;
+            $this->procPipes[$index] = $pipes;
+        } else {
+            $this->procRef[$itemType][$filename][$index] = $proc;
+            $this->procPipes[$itemType][$filename][$index] = $pipes;
+        }
+        return true;
+    }
+    /**
+     * Writes all of a string to a stream, across partial writes.
+     *
+     * @param resource $stream The stream to write to.
+     * @param string   $text   The text to write.
+     *
+     * @return bool true when every byte was written.
+     */
+    private function _writeAll($stream, $text)
+    {
+        $length = strlen($text);
+        for ($done = 0; $done < $length;) {
+            $n = @fwrite($stream, substr($text, $done));
+            if (false === $n || 0 === $n) {
+                return false;
+            }
+            $done += $n;
+        }
+        return true;
+    }
+    /**
+     * Signals a process and every descendant, parent first
+     *
+     * The tree is read from /proc once, then signaled by _signalTree().
+     * $pid itself is always signaled, even when /proc has no entry for it.
+     *
+     * @param int   $pid the root of the tree
+     * @param mixed $sig the signal to kill with
+     *
+     * @return void
+     */
+    public function killAll($pid, $sig)
+    {
+        $pid = (int)$pid;
+        $tree = $this->_procTree($pid);
+        $this->_signalTree($tree, $sig);
+        // The pid itself is always signaled, even if it was not in /proc.
+        if (!isset($tree[$pid])) {
+            posix_kill($pid, $sig);
+        }
+    }
+    /**
+     * Signals every live process of a snapshot, parent first.
+     *
+     * Parent first is deliberate: the parent is an sh chaining one
+     * udp-sender per partition, and killing a sender first would let sh
+     * start the next one. A pid that is gone or recycled is skipped, so a
+     * stranger that inherited the number is never signaled.
+     *
+     * @param array $tree pid => start time, from _procTree().
+     * @param mixed $sig  The signal to send.
+     *
+     * @return void
+     */
+    private function _signalTree(array $tree, $sig)
+    {
+        foreach ($tree as $pid => $start) {
+            if (!$this->_pidGone($pid, $start)) {
+                posix_kill($pid, $sig);
+            }
+        }
+    }
+    /**
+     * Reads one pid's state, parent and start time from /proc.
+     *
+     * The comm field is parenthesized and may hold spaces and parens, so the
+     * rest of the line is parsed from the LAST ')'. No shell is involved.
+     *
+     * @param int $pid The pid to read.
+     *
+     * @return array|null ['state', 'ppid', 'start'], or null when it is gone.
+     */
+    private function _procStat($pid)
+    {
+        $stat = @file_get_contents(sprintf('/proc/%d/stat', (int)$pid));
+        if (false === $stat || '' === $stat) {
+            return null;
+        }
+        $end = strrpos($stat, ')');
+        if (false === $end) {
+            return null;
+        }
+        // After ')' field 3 (state) is index 0, so ppid is 1 and the
+        // start time (field 22) is index 19.
+        $fields = preg_split('/\s+/', trim(substr($stat, $end + 1)));
+        if (count($fields) < 20) {
+            return null;
+        }
+        return [
+            'state' => $fields[0],
+            'ppid' => (int)$fields[1],
+            'start' => $fields[19]
+        ];
+    }
+    /**
+     * Snapshots a process and every descendant of it.
+     *
+     * Taken BEFORE anything is signaled: once the parent dies its children
+     * are reparented to pid 1 and can no longer be found by walking down.
+     * The start time is kept so a recycled pid is not mistaken for the
+     * original.
+     *
+     * @param int $pid The root pid.
+     *
+     * @return array pid => start time, parent before child. Empty when the
+     *               root is already gone.
+     */
+    private function _procTree($pid)
+    {
+        $pid = (int)$pid;
+        $root = $pid > 0 ? $this->_procStat($pid) : null;
+        if (null === $root) {
+            return [];
+        }
+        $kids = [];
+        $start = [$pid => $root['start']];
+        foreach ((array)glob('/proc/[0-9]*', GLOB_ONLYDIR) as $dir) {
+            $child = (int)substr($dir, 6);
+            $stat = $this->_procStat($child);
+            if (null === $stat || $child === $pid) {
+                continue;
+            }
+            $kids[$stat['ppid']][] = $child;
+            $start[$child] = $stat['start'];
+        }
+        $tree = [$pid => $root['start']];
+        $queue = [$pid];
+        while (null !== ($cur = array_shift($queue))) {
+            foreach ((array)($kids[$cur] ?? []) as $childPid) {
+                if (isset($tree[$childPid])) {
+                    continue;
+                }
+                $tree[$childPid] = $start[$childPid];
+                $queue[] = $childPid;
+            }
+        }
+        return $tree;
+    }
+    /**
+     * Is a snapshotted process gone?
+     *
+     * Gone is: no /proc entry, a zombie (holds no port), or a different
+     * start time (the pid was recycled by something else).
+     *
+     * @param int    $pid   The pid.
+     * @param string $start Its start time at snapshot.
+     *
+     * @return bool
+     */
+    private function _pidGone($pid, $start)
+    {
+        $stat = $this->_procStat($pid);
+        return null === $stat
+            || 'Z' === $stat['state']
+            || $stat['start'] !== $start;
+    }
+    /**
+     * Is every process in a snapshot gone?
+     *
+     * @param array $tree pid => start time, from _procTree().
+     *
+     * @return bool
+     */
+    private function _treeGone(array $tree)
+    {
+        foreach ($tree as $pid => $start) {
+            if (!$this->_pidGone($pid, $start)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    /**
+     * Is a pid still present, and still running what we started?
+     *
+     * /proc is read rather than posix_kill($pid, 0) because a pid can be
+     * recycled between the kill and the check. Matching the cmdline means a
+     * reused pid running something else answers "gone", which is the honest
+     * answer -- and a zombie, whose cmdline is empty, answers "gone" too,
+     * correctly: it holds no port and no file.
+     *
+     * @param int    $pid   The pid to test.
+     * @param string $match Substring the cmdline must contain, if any.
+     *
+     * @return bool
+     */
+    public function isPidAlive($pid, $match = '')
+    {
+        $pid = (int)$pid;
+        if ($pid < 1) {
+            return false;
+        }
+        $cmdline = @file_get_contents(
+            sprintf('/proc/%d/cmdline', $pid)
+        );
+        if (empty($cmdline)) {
+            return false;
+        }
+        if ('' === $match) {
+            return true;
+        }
+        return false !== strpos(
+            str_replace("\0", ' ', $cmdline),
+            $match
+        );
+    }
+    /**
+     * Waits, bounded, for a handle to exit and its whole tree to go.
+     *
+     * @param resource $procRef The proc_open() handle.
+     * @param array    $tree    pid => start time snapshot of its tree.
+     * @param int      $tenths  How many tenths of a second to wait.
+     *
+     * @return bool True if everything is gone within the window.
+     */
+    private function _waitForTree($procRef, array $tree, $tenths = 30)
+    {
+        for ($i = 0; $i < $tenths; $i++) {
+            if (!$this->isRunning($procRef) && $this->_treeGone($tree)) {
+                return true;
+            }
+            usleep(100000);
+        }
+        return !$this->isRunning($procRef) && $this->_treeGone($tree);
+    }
+    /**
+     * Terminates a process tree and reports whether it is actually gone.
+     *
+     * SIGTERM the tree, wait, then SIGKILL what is left. Both halves matter:
+     *
+     * - proc_close() BLOCKS until the child is reaped, so a process that
+     *   ignored SIGTERM used to hang the daemon inside the kill itself.
+     * - the answer is only honest once the process has had a chance to go,
+     *   and callers act on it: MulticastTask only releases its ownership
+     *   row when the sender is really gone.
+     *
+     * The handle is deliberately NOT closed when the process survives
+     * everything -- proc_close() would block forever waiting to reap it.
+     * Leaking one handle beats wedging the daemon, and the caller is told.
+     *
+     * @param resource $procRef The proc_open() handle.
+     *
+     * @return bool True when nothing is left running.
+     */
+    private function _terminateProc($procRef)
+    {
+        if (!is_resource($procRef)) {
+            return true;
+        }
+        if (!$this->isRunning($procRef)) {
+            // Already exited; proc_close() only reaps it.
+            proc_close($procRef);
+            return true;
+        }
+        $pid = (int)$this->getPID($procRef);
+        // Snapshot the whole tree before any signal. The handle is an sh
+        // chaining one udp-sender per partition; sh dies on SIGTERM at once,
+        // so waiting on the handle alone said "gone" while a sender that
+        // ignored SIGTERM lived on as an orphan holding its port base.
+        $tree = $this->_procTree($pid);
+        $this->_signalTree($tree, SIGTERM);
+        proc_terminate($procRef, SIGTERM);
+        $gone = $this->_waitForTree($procRef, $tree);
+        if (!$gone) {
+            $this->_signalTree($tree, SIGKILL);
+            proc_terminate($procRef, SIGKILL);
+            $gone = $this->_waitForTree($procRef, $tree);
+        }
+        // The wait re-checks the handle and every snapshotted pid last.
+        if (!$gone) {
+            return false;
+        }
+        proc_close($procRef);
+        return true;
+    }
+    /**
+     * Closes out a set of proc_open() pipes.
+     *
+     * @param mixed $pipes The stored pipe set, if any.
+     *
+     * @return void
+     */
+    private function _closePipes($pipes)
+    {
+        foreach ((array)$pipes as &$close) {
+            if (is_resource($close)) {
+                fclose($close);
+            }
+            unset($close);
+        }
+    }
+    /**
+     * Kills the tasking.
+     *
+     * Returns whether the process is GONE by the time the call finishes:
+     * true when nothing is left running, false when it survived SIGTERM
+     * and SIGKILL. That is the only question a caller can act on, and it
+     * was previously unanswerable -- the old code returned false after a
+     * SUCCESSFUL kill, returned !$isRunning ("was it already dead") from
+     * the itemType branch, and fell off the end returning null when the
+     * process had already exited. MulticastTask::killTask() discarded it
+     * and hardcoded true, which left the "could not be killed" arms in
+     * MulticastManager unreachable.
+     *
+     * @param int    $index    the index for the item to look into
+     * @param mixed  $itemType the type of the item
+     * @param string $filename the filename to close out
+     *
+     * @return bool True when the process is gone.
+     */
+    public function killTasking(
+        $index = 0,
+        $itemType = false,
+        $filename = false
+    ) {
+        if ($itemType === false) {
+            // isset guard: killTask() is also called on a task whose start
+            // FAILED, where no pipes were ever stored -- MulticastManager
+            // does exactly that. Unguarded this warned on every failed
+            // multicast start under PHP 8.
+            if (isset($this->procPipes[$index])) {
+                $this->_closePipes($this->procPipes[$index]);
+                unset($this->procPipes[$index]);
+            }
+            // procRef may be an array keyed by $index or a single resource
+            // (the multicast path collapses it to one resource via
+            // array_shift). Resolve to a single reference so we never index
+            // into a resource, which emits a warning under PHP 8.
+            $procRef = is_array($this->procRef)
+                ? ($this->procRef[$index] ?? null)
+                : $this->procRef;
+            return $this->_terminateProc($procRef);
+        }
+        if (!isset($this->procRef[$itemType][$filename][$index])) {
+            return true;
+        }
+        $procRef = $this->procRef[$itemType][$filename][$index];
+        if (isset($this->procPipes[$itemType][$filename][$index])) {
+            $this->_closePipes(
+                $this->procPipes[$itemType][$filename][$index]
+            );
+            unset($this->procPipes[$itemType][$filename][$index]);
+        }
+        // Both sides of the pair are dropped, not just the pipes: the
+        // handle is closed below, and cleanupProcList() walks procRef
+        // expecting a live resource with matching pipes still beside it.
+        unset($this->procRef[$itemType][$filename][$index]);
+        return $this->_terminateProc($procRef);
+    }
+    /**
+     * Gets the pid of the running reference
+     *
+     * @param resouce $procRef the reference to check
+     *
+     * @return int
+     */
+    public function getPID($procRef)
+    {
+        if (!is_resource($procRef)) {
+            return false;
+        }
+        $ar = proc_get_status($procRef);
+        return $ar['pid'];
+    }
+    /**
+     * Checks if the passed reference is still running
+     *
+     * @param resource $procRef the reference to check
+     *
+     * @return bool
+     */
+    public function isRunning($procRef)
+    {
+        if (!is_resource($procRef)) {
+            return false;
+        }
+        $ar = proc_get_status($procRef);
+        return $ar['running'];
+    }
+    /**
+     * The still-running transfer for one item, or null.
+     *
+     * Reads the path startTasking() writes: procRef[type][name][index].
+     * The guard in replicateItems() used to test procRef[type][index], a key
+     * nothing writes, so it never saw a running transfer (forum 18301).
+     *
+     * @param string $itemType the item type, as startTasking() was given it
+     * @param string $name     the item name
+     * @param mixed  $index    the transfer index
+     *
+     * @return mixed the process handle, or null
+     */
+    private function _transferRunning($itemType, $name, $index)
+    {
+        if (!isset($this->procRef[$itemType][$name][$index])) {
+            return null;
+        }
+        $procRef = $this->procRef[$itemType][$name][$index];
+        return $this->isRunning($procRef) ? $procRef : null;
+    }
+    /**
+     * Returns the full process status (running flag and exit code).
+     *
+     * Unlike isRunning()/getPID(), this exposes the exit code. PHP's
+     * proc_get_status only reports a real exitcode on the FIRST call
+     * after the process terminates (subsequent calls return -1), so a
+     * caller that needs the exit code must read it through this method
+     * INSTEAD of calling isRunning() first -- otherwise isRunning()
+     * consumes it.
+     *
+     * @param resource $procRef the reference to check
+     *
+     * @return array|bool the proc_get_status array, or false if no ref
+     */
+    public function getProcStatus($procRef)
+    {
+        if (!is_resource($procRef)) {
+            return false;
+        }
+        return proc_get_status($procRef);
+    }
+    /**
+     * Local file glob recursive getter.
+     *
+     * @param string $pattern a Pattern for globbing onto.
+     * @param mixed  $flags   any required flags.
+     *
+     * @return array
+     */
+    public static function globrecursive(
+        $pattern,
+        $flags = 0
+    ) {
+        $files = glob($pattern, $flags);
+        foreach (glob(dirname($pattern).'/*', GLOB_ONLYDIR|GLOB_NOSORT) as &$dir) {
+            $files = self::fastmerge(
+                (array)$files,
+                self::globrecursive(
+                    $dir . '/' . basename($pattern),
+                    $flags
+                )
+            );
+            unset($dir);
+        }
+        return $files;
+    }
+    /**
+     * Do some housekeeping jobs in between the replication.
+     *
+     * @return void
+     */
+    public function doHousekeeping()
+    {
+        $this->cleanupProcList();
+    }
+    /**
+     * Cleans up our process lists.
+     *
+     * @return array
+     */
+    public function cleanupProcList()
+    {
+        // Iterated over key SNAPSHOTS, with every read and write going to
+        // $this->procRef / $this->procPipes by full path.
+        //
+        // The obvious form -- foreach ((array)$this->procRef as &$x) -- does
+        // not work: casting produces a TEMPORARY, so &$x binds into the copy
+        // and every unset() through it is silently discarded. A finished
+        // transfer then stays in the list forever, and since housekeeping
+        // runs every 100ms the daemon re-reports it about ten times a
+        // second for the life of the process, filling the log while
+        // proc_close() is called again and again on the same handle. The
+        // casts were added for PHP 8 null safety and are still wanted;
+        // array_keys() gives that plus a stable iteration order that is
+        // safe to unset from.
+        //
+        // count() on a missing key is a TypeError under PHP 8, not a
+        // warning -- an uncaught one, in a daemon, so the replicator would
+        // die outright and the unit would simply stop syncing. empty() is
+        // null-safe and means the same thing at every site here: no entry
+        // and an entry holding nothing both want the key dropped. The two
+        // structures are kept in step by startTasking() and killTasking(),
+        // but nothing enforces that, and this is not the place to find out.
+        foreach (array_keys((array)$this->procRef) as $item) {
+            foreach (array_keys((array)$this->procRef[$item]) as $image) {
+                foreach (array_keys((array)$this->procRef[$item][$image]) as $i) {
+                    $proc = $this->procRef[$item][$image][$i];
+                    if ($this->isRunning($proc)) {
+                        continue;
+                    }
+                    self::outall(
+                        ' | '
+                        . _('Sync finished - ')
+                        . print_r($proc, true)
+                    );
+                    $pipes = (array)($this->procPipes[$item][$image][$i] ?? []);
+                    foreach (array_keys($pipes) as $j) {
+                        if (is_resource($pipes[$j])) {
+                            fclose($pipes[$j]);
+                        }
+                    }
+                    unset($this->procPipes[$item][$image][$i]);
+                    if (is_resource($proc)) {
+                        proc_close($proc);
+                    }
+                    unset($this->procRef[$item][$image][$i]);
+                }
+                if (empty($this->procRef[$item][$image])) {
+                    unset($this->procRef[$item][$image]);
+                }
+                if (empty($this->procPipes[$item][$image])) {
+                    unset($this->procPipes[$item][$image]);
+                }
+            }
+            if (empty($this->procRef[$item])) {
+                unset($this->procRef[$item]);
+            }
+            if (empty($this->procPipes[$item])) {
+                unset($this->procPipes[$item]);
+            }
+        }
+    }
+}

@@ -1,0 +1,28 @@
+# Sopor <sopor@users.noreply.hosted.weblate.org>, 2025.
+# Shasheen Ediriweera <shasheene@gmail.com>, 2025.
+msgid ""
+msgstr ""
+"PO-Revision-Date: 2025-06-30 15:58+0000\n"
+"Last-Translator: Shasheen Ediriweera <shasheene@gmail.com>\n"
+"Language-Team: Swedish <https://hosted.weblate.org/projects/rescuezilla/"
+"graphical-shutdown/sv/>\n"
+"Language: sv\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=n != 1;\n"
+"X-Generator: Weblate 5.13-dev\n"
+
+msgid "End Session"
+msgstr "Avsluta session"
+
+msgid "Cancel"
+msgstr "Avbryt"
+
+msgid "Shutdown"
+msgstr "Stäng av"
+
+msgid "Reboot"
+msgstr "Starta om"
+
+msgid "Choose action."
+msgstr "Välj åtgärd."

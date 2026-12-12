@@ -1,0 +1,40 @@
+# Chinese translation of Rescuezilla
+# Copyright (C) 2021
+# This file is distributed under the same license as the PACKAGE package.
+# mzky, 2021
+# Submitted at: https://github.com/rescuezilla/rescuezilla/issues/191
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE VERSION\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2021-03-02 00:00+0000\n"
+"PO-Revision-Date: 2021-05-21 10:02+0000\n"
+"Last-Translator: 池边树下 <mzky@163.com>\n"
+"Language-Team: Chinese (Simplified) <https://hosted.weblate.org/projects/"
+"rescuezilla/grub-boot/zh_Hans/>\n"
+"Language: zh\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"X-Generator: Weblate 4.7-dev\n"
+
+msgid "Start Rescuezilla"
+msgstr "启动Rescuezilla"
+
+msgid "Graphical fallback mode"
+msgstr "图形应急模式"
+
+msgid "Load USB into RAM"
+msgstr "USB设备启动"
+
+msgid "Check USB for defects"
+msgstr "检测USB设备"
+
+msgid "Enter BIOS Setup"
+msgstr "进入BIOS设置"
+
+msgid "Memory test"
+msgstr "内存检测"
+

@@ -1,0 +1,1469 @@
+<?php
+/**
+ * Handler of the user as authenticated
+ *
+ * PHP version 7.4+
+ *
+ * @category User
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\Items;
+
+use FOG\Audit\Audit;
+use FOG\Auth\Authorization;
+use FOG\Auth\Identity;
+use FOG\Auth\SiteScope;
+use FOG\Base\FOGController;
+use FOG\Managers\UserPrefManager;
+use FOG\Router\Route;
+
+/**
+ * Handler of the user as authenticated
+ *
+ * @category User
+ * @package  FOGProject
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+class User extends FOGController
+{
+    // "@" is allowed so an email address can sign in. The user form accepts
+    // one (UserManagement::USERNAME_REGEX), and an account the form can
+    // create must be one somebody can sign in as.
+    const PATTERN = '/(?=^.{3,50}$)^(?!.*[_\s\-\.]{2,})[\w0-9][\w0-9\s\-\.@]*[\w0-9]$/i';
+    /**
+     * A session established by presenting a local password.
+     *
+     * The default, and the one that must never stop working: break-glass
+     * depends on password login remaining reachable when an identity
+     * provider is not.
+     *
+     * @var string
+     */
+    const AUTH_SOURCE_PASSWORD = 'password';
+    /**
+     * The user preference that holds this account's interface language.
+     *
+     * A language code such as 'fr' or 'pl'. Absent means "no preference":
+     * FOG_DEFAULT_LOCALE applies.
+     */
+    const LANGUAGE_PREF = 'display.language';
+    /**
+     * A session whose provenance was supplied but unusable.
+     *
+     * Recorded rather than guessed. A provider handing over something that
+     * is not a plain slug is a bug in that provider, and "unknown" is the
+     * honest entry in an audit trail.
+     *
+     * @var string
+     */
+    const AUTH_SOURCE_UNKNOWN = 'unknown';
+    /**
+     * The users table
+     *
+     * @var string
+     */
+    protected $databaseTable = 'users';
+    /**
+     * The user table fields and common names
+     *
+     * @var array
+     */
+    protected $databaseFields = [
+        'id' => 'uId',
+        'name' => 'uName',
+        'password' => 'uPass',
+        'createdTime' => 'uCreateDate',
+        'createdBy' => 'uCreateBy',
+        'type' => 'uType',
+        'display' => 'uDisplay',
+        'api' => 'uAllowAPI',
+        'token' => 'uAPIToken',
+        // '' = local account. Non-empty names the external provider that
+        // authenticates this user (e.g. 'ldap'); see schema step 314.
+        'authsource' => 'uAuthSource',
+        // '1' = this account may hold API credentials but may not sign in.
+        // See isAPIOnly() and schema step 360.
+        'apionly' => 'uAPIOnly'
+    ];
+    /**
+     * The required fields
+     *
+     * @var array
+     */
+    protected $databaseFieldsRequired = [
+        'name',
+        'password'
+    ];
+    /**
+     * Additional fields.
+     *
+     * @var array
+     */
+    protected $additionalFields = [
+        'roles',
+        'usergroups'
+    ];
+    /**
+     * Generates an encrypted hash
+     *
+     * @param string $password the password
+     * @param int    $cost     cost of hash
+     *
+     * @return string
+     */
+    public static function generateHash(
+        $password,
+        $cost = 11
+    ) {
+        return password_hash(
+            $password,
+            PASSWORD_BCRYPT,
+            ['cost' => $cost]
+        );
+    }
+    /**
+     * Whether a value is already a stored password, not a password.
+     *
+     * The CSV import stores a recognized hash as-is, so a "CSV (All)" file
+     * written with "Include password hashes" moves an account between
+     * servers with its password intact. Anything else is a password somebody
+     * typed into the file, and storing that raw would leave an account no
+     * password can ever open, because passwordValidate() compares against a
+     * hash.
+     *
+     * The two shapes are the two passwordValidate() accepts: anything
+     * password_hash() produced, and the bare 32-hex MD5 a 1.5 export can
+     * carry, which the first login upgrades. A typed password that is
+     * exactly 32 hex characters reads as MD5; that is the price of taking a
+     * 1.5 file unchanged.
+     *
+     * @param string $value the imported value
+     *
+     * @return bool
+     */
+    public static function isStoredHash($value)
+    {
+        $value = (string)$value;
+        return !empty(password_get_info($value)['algo'])
+            || (bool)preg_match('#^[a-f0-9]{32}$#i', $value);
+    }
+    /**
+     * Validates the users password and user
+     *
+     * The $adminTest parameter is gone. It made the credential typed into
+     * the old delete re-authentication prompt belong to a uType 0 account --
+     * pre-RBAC shorthand for "not a mobile user". Under roles the tiering is
+     * the role's job. That prompt is gone too: delete now asks for
+     * confirmation, not a password.
+     *
+     * @param string $username the username to test
+     * @param string $password the password to test
+     * @param bool   $remember Are we remembering user?
+     *
+     * @return bool
+     */
+    /**
+     * Records a refused credential.
+     *
+     * Here rather than in validatePw() or loginPost() because this is the
+     * one funnel every password check reaches: the web login form goes
+     * through validatePw(), the iPXE menu and service/checkcredentials.php
+     * call this directly, and authenticateOnly() does too. Auditing at any
+     * of those would cover a quarter of them, which is exactly the gap ADR
+     * 0021 recorded for fog_login_failed.log -- a file written only by the
+     * web form, and retired in merge 9 once this covered all four.
+     *
+     * NO REASON IS RECORDED, and that is a decision rather than an
+     * omission. The reasons available here are "no such account", "wrong
+     * password", "account is external and nothing vouched for it" and
+     * "wrong user type" -- and writing which one it was into a readable log
+     * is user enumeration with an audit badge. The username, the address,
+     * the time and the fact of refusal are the facts worth keeping.
+     *
+     * The subject is the ATTEMPTED name, and subjectID stays 0 unless the
+     * account resolved: an id here would assert that the attempt named a
+     * real account, which is the same disclosure.
+     *
+     * @param string $username the name that was attempted
+     * @param object $tmpUser  the account it resolved to, if any
+     *
+     * @return void
+     */
+    private static function _auditLoginFailure($username, $tmpUser = null)
+    {
+        // No name presented is not a failed attempt, it is no attempt.
+        // Route::_testAuth() calls passwordValidate() with whatever basic
+        // auth produced, which is a pair of empty strings on every API
+        // request that carries no Authorization header at all -- and those
+        // are ordinary traffic, not credential guesses. Recording them would
+        // bury the real ones.
+        if ('' === trim((string)$username)) {
+            return;
+        }
+        Audit::record(
+            [
+                'type' => Audit::LOGIN_FAILED,
+                'outcome' => Audit::DENIED,
+                'subjectType' => 'user',
+                'subjectID' => 0,
+                'subjectLabel' => (string)$username,
+                // The actor IS the attempted name. Falling back to the
+                // machine actor here would record every failed login as
+                // something FOG did to itself.
+                'createdBy' => (string)$username,
+                'authSource' => $tmpUser instanceof User
+                    ? (string)$tmpUser->get('authsource')
+                    : '',
+                'renderable' => 1
+            ]
+        );
+    }
+    /**
+     * Whether this account is barred from interactive sign-in.
+     *
+     * An API-only account is a service account: it may hold API tokens and
+     * act with its roles over REST, and no browser session may ever be made
+     * for it. Four separate places enforce that, because FOG has several
+     * separate ways a session comes into existence or is reused, and no
+     * single one of them sits downstream of the others:
+     *
+     *   - passwordValidate(), which is where the local password and the
+     *     iPXE menu login both land, and which is the ONLY one of these
+     *     that runs before the remember-me cookie is minted;
+     *   - establishSession(), where a provider that proves an identity by
+     *     itself (OIDC today) hands over;
+     *   - _isLoggedIn(), which the remember-me replay in ProcessLogin acts
+     *     on, and which catches a cookie issued before the flag was set;
+     *   - LoadGlobals, which drops an existing session on its next request.
+     *     _isLoggedIn() alone did not: most of its callers ignore its
+     *     return, so an account marked while signed in kept its session.
+     *
+     * Reads the column rather than caching the answer: the flag can be set
+     * while the account is signed in, and the point of the last check is
+     * that the very next request stops.
+     *
+     * @return bool
+     */
+    public function isAPIOnly()
+    {
+        return '1' === (string)$this->get('apionly');
+    }
+    /**
+     * The per-request cache of allowedNetworks(), keyed by user id.
+     *
+     * @var array
+     */
+    private static $_networkCache = [];
+    /**
+     * Forget the cached allowed networks (after a role write).
+     *
+     * @return void
+     */
+    public static function resetNetworkCache()
+    {
+        self::$_networkCache = [];
+    }
+    /**
+     * The address the current request came from.
+     *
+     * REMOTE_ADDR and nothing else. X-Forwarded-For is written by the
+     * caller, so trusting it would let anyone name an allowed address for
+     * themselves (the same rule FOGClient applies). Behind a reverse proxy
+     * every request carries the proxy's address, which is why the help text
+     * on the field says so. Falls back to $_SERVER because filter_input()
+     * returns null under the CLI.
+     *
+     * @return string The address, or '' when there is none (CLI).
+     */
+    public static function requestAddress()
+    {
+        $ip = filter_input(INPUT_SERVER, 'REMOTE_ADDR');
+        if (!$ip) {
+            $ip = $_SERVER['REMOTE_ADDR'] ?? '';
+        }
+        return trim((string)$ip);
+    }
+    /**
+     * The networks this user may sign in and use the API from.
+     *
+     * The union of the lists of EVERY role the user holds, directly
+     * (roleUserAssoc) or through a user group (userGroupMembers +
+     * roleUserGroupAssoc), counting only roles whose list is not empty. An
+     * empty result means the user is unrestricted. A role with no list does
+     * not open the gate: otherwise holding any harmless role would bypass
+     * the restriction a stricter role sets.
+     *
+     * This is a gate on browser sessions and the REST API only, never a
+     * filter on permissions. The iPXE menu checks permissions
+     * (IpxeBootMenu), so filtering them by address would break the case the
+     * feature exists for: the same user starting a task from the boot menu
+     * from any address.
+     *
+     * @param array $overrides Role id => normalized list, replacing that
+     *                         role's stored value. Only the self-lockout
+     *                         guard in Role::save() uses this, to ask "what
+     *                         if the role said this"; such a call is not
+     *                         cached.
+     *
+     * @return array The entries, one address or CIDR each.
+     */
+    public function allowedNetworks(array $overrides = [])
+    {
+        $userID = (int)$this->get('id');
+        if ($userID < 1) {
+            return [];
+        }
+        if (!count($overrides) && isset(self::$_networkCache[$userID])) {
+            return self::$_networkCache[$userID];
+        }
+        $sql = 'SELECT `rID`, `rAllowedNetworks` '
+            . 'FROM `roles` '
+            . 'JOIN `roleUserAssoc` ON `ruaRoleID` = `rID` '
+            . 'WHERE `ruaUserID` = :userid '
+            . 'UNION '
+            . 'SELECT `rID`, `rAllowedNetworks` '
+            . 'FROM `roles` '
+            . 'JOIN `roleUserGroupAssoc` ON `rugRoleID` = `rID` '
+            . 'JOIN `userGroupMembers` ON `ugmGroupID` = `rugGroupID` '
+            . 'WHERE `ugmUserID` = :usergroupid';
+        $rows = self::$DB
+            ->query(
+                $sql,
+                [],
+                ['userid' => $userID, 'usergroupid' => $userID]
+            )
+            ->fetch(\PDO::FETCH_ASSOC, 'fetch_all')
+            ->get();
+        $entries = [];
+        foreach ((array)$rows as $row) {
+            $value = (string)($row['rAllowedNetworks'] ?? '');
+            $rid = (int)($row['rID'] ?? 0);
+            if (array_key_exists($rid, $overrides)) {
+                $value = (string)$overrides[$rid];
+            }
+            $parts = Role::splitNetworks($value);
+            $entries = array_merge($entries, $parts);
+        }
+        $entries = array_values(array_unique($entries));
+        if (!count($overrides)) {
+            self::$_networkCache[$userID] = $entries;
+        }
+        return $entries;
+    }
+    /**
+     * Whether this account may hold a browser session on this request.
+     *
+     * The one test both session gates run: LoadGlobals for an existing
+     * session and _isLoggedIn() for a remember-me replay. One method so the
+     * two can never disagree. False for an API-only account, and for an
+     * account whose roles restrict it to networks this request is not from.
+     *
+     * @return bool
+     */
+    public function sessionPermittedHere()
+    {
+        return !$this->isAPIOnly()
+            && $this->networkAllows(self::requestAddress());
+    }
+    /**
+     * Whether this user may use the web UI and the API from an address.
+     *
+     * No list means unrestricted. An empty address with a list in force is
+     * refused, the same as FOGBase::hostKeySourceAllowed().
+     *
+     * Loopback gets NO exception. A reverse proxy on the FOG server itself
+     * makes every request arrive from 127.0.0.1, so an always-allowed
+     * loopback would let everyone through from anywhere, and nothing would
+     * say so. A role that must allow the server itself lists 127.0.0.1.
+     * Recovery from a lockout is another unrestricted administrator, or
+     * clearing roles.rAllowedNetworks in the database; Role::save() refuses
+     * the edit that would lock out the person making it.
+     *
+     * The gates are exactly four, and each guards a different way in:
+     * establishSession() (a new sign-in, whichever provider vouched for it),
+     * LoadGlobals (an existing session, on every request: a session that
+     * moved address, a role edited while signed in, a replayed cookie),
+     * _isLoggedIn() (the remember-me replay in ProcessLogin, which acts on
+     * its return) and Route for token and basic-auth API clients, which
+     * never have a session. passwordValidate() and
+     * authenticate() get NO check, deliberately: the iPXE menu and
+     * service/checkcredentials.php (FOS) share them, and both must keep
+     * working from any address.
+     *
+     * @param string $ip        The address to test.
+     * @param array  $overrides See allowedNetworks().
+     *
+     * @return bool
+     */
+    public function networkAllows($ip, array $overrides = [])
+    {
+        $list = $this->allowedNetworks($overrides);
+        if (!count($list)) {
+            return true;
+        }
+        $ip = trim((string)$ip);
+        if ('' === $ip) {
+            return false;
+        }
+        return Role::networkListAllows($ip, $list);
+    }
+    public function passwordValidate(
+        $username,
+        $password,
+        $remember = false
+    ) {
+        /**
+         * Test the username for funky characters and return
+         * immediately if found.
+         */
+        $test = preg_match(
+            self::PATTERN,
+            $username
+        );
+        $tmpUser = new User();
+        // An external provider (LDAP today, any auth plugin tomorrow) sets
+        // this to true to state that it has already proven the identity
+        // against its own directory. Without it a plugin had no way to say
+        // "this person is who they claim" and its only option was to write
+        // the directory password into uPass so the compare below would pass
+        // -- which is why FOG has been storing bcrypt hashes of live AD
+        // passwords. It is honored ONLY for accounts carrying an
+        // authsource stamp, so it can never be used to bypass the password
+        // of a local account.
+        $authenticated = false;
+        self::$HookManager->processEvent(
+            'USER_LOGGING_IN',
+            [
+                'username' => $username,
+                'password' => $password,
+                'user' => &$tmpUser,
+                'authenticated' => &$authenticated
+            ]
+        );
+        $typeIsValid = true;
+        $ident = (int)$tmpUser->get('id');
+        if (!$tmpUser->isValid()) {
+            $tmpUser = (new User())
+                ->set('name', $username)
+                ->load('name');
+        }
+        $isExternal = ('' !== trim((string)$tmpUser->get('authsource')));
+        // An externally sourced account has no usable local password, so a
+        // local credential must never authenticate it. This is the check
+        // that makes a leftover shadow row harmless: with the auth plugin
+        // uninstalled or its server unreachable nothing vouches for the
+        // account, and the row stops being a login. It also replaces the
+        // LDAP plugin's own isLdapType() guard, which never fired because
+        // USER_TYPE_HOOK rewrote the type it tested one block earlier.
+        if ($isExternal && true !== $authenticated) {
+            self::_auditLoginFailure($username, $tmpUser);
+            return false;
+        }
+        /*
+         * An API-only account has no interactive login, whoever vouches for
+         * it. Refused HERE rather than only at establishSession() because
+         * this method mints the remember-me cookie and its userAuths row a
+         * few lines below: refusing downstream would leave a working
+         * two-day credential behind for a login that was rejected.
+         *
+         * Placed after the external check so a directory-sourced service
+         * account is still refused for the reason that applies first, and
+         * before the password compare so nothing is learned about the
+         * stored credential either way.
+         *
+         * Recorded as an ordinary failed login, which is what it is: the
+         * row carries the presented name and the attempt is visible beside
+         * every other one rather than in a category of its own.
+         */
+        if ($tmpUser->isValid() && $tmpUser->isAPIOnly()) {
+            self::_auditLoginFailure($username, $tmpUser);
+            return false;
+        }
+        if (!$isExternal
+            && $tmpUser->isValid()
+            && preg_match('#^[a-f0-9]{32}$#i', $tmpUser->get('password'))
+            && md5($password) === $tmpUser->get('password')
+        ) {
+            $tmpUser
+                ->set('password', $password)
+                ->save();
+        }
+        // $isExternal implies $authenticated by the guard above, which
+        // returned for every other external case.
+        $passValid = $isExternal ? true : (bool)password_verify(
+            $password,
+            $tmpUser->get('password')
+        );
+        $type = $tmpUser->get('type');
+        self::$HookManager->processEvent(
+            'USER_TYPE_HOOK',
+            ['type' => &$type]
+        );
+        self::$HookManager->processEvent(
+            'USER_TYPE_VALID',
+            [
+                'type' => &$type,
+                'typeIsValid' => &$typeIsValid
+            ]
+        );
+        if ($typeIsValid && !in_array($type, [0, 1])) {
+            $typeIsValid = false;
+        }
+        if (!$test
+            || $ident < 0
+            || !$tmpUser->isValid()
+            || !$typeIsValid
+            || !$passValid
+        ) {
+            self::_auditLoginFailure($username, $tmpUser);
+            return false;
+        }
+        $this
+            ->set('id', $tmpUser->get('id'))
+            ->set('name', $username)
+            ->set('password', '', true)
+            ->set('type', $type);
+        unset($tmpUser);
+        if ($remember && $passValid) {
+            $this->_issueRememberMe();
+        }
+        return $passValid;
+    }
+    /**
+     * Mints the remember-me cookies and their userAuths row for this user.
+     *
+     * Split out of passwordValidate() so validatePw() can issue it AFTER
+     * establishSession() has accepted the sign-in. Issued before, a sign-in
+     * refused by the role network gate would leave a working two-day
+     * credential behind. passwordValidate() still calls it when asked to
+     * remember, so third-party callers keep their behavior.
+     *
+     * @return void
+     */
+    private function _issueRememberMe()
+    {
+        // Remember-me is per-user, carried by the foguserauth* cookies
+        // and UserAuth token below. It must NOT touch the shared
+        // FOG_ALWAYS_LOGGED_IN setting -- doing so disabled the
+        // inactivity timeout for every user, install-wide.
+        // Setup Cookie stuff.
+        $current_time = self::nicedate()->getTimestamp();
+        $cookieexp = $current_time + (2 * 24 * 60 * 60);
+        $password = self::getToken(16);
+        $selector = self::getToken(32);
+        $expire = self::niceDate()
+            ->setTimestamp($cookieexp)
+            ->format('Y-m-d H:i:s');
+        self::setAuthCookie('foguserauthpass', $password, $cookieexp);
+        self::setAuthCookie('foguserauthsel', $selector, $cookieexp);
+
+        // Trim expired tokens before adding a new one; this is the
+        // only point at which the userAuths table grows.
+        UserAuth::reapExpired();
+
+        // Build and create authorization/authentication system.
+        $password_hash = UserAuth::generateHash($password);
+        $selector_hash = UserAuth::generateHash($selector);
+        $auth = (new UserAuth())
+            ->set('userID', $this->get('id'))
+            ->set('expire', $expire)
+            ->set('selector', $selector_hash)
+            ->set('password', $password_hash)
+            ->save();
+
+        // Set the id in the cookie for this particular auth item.
+        self::setAuthCookie('foguserauthid', $auth->get('id'), $cookieexp);
+    }
+    /**
+     * Proves an identity, and does nothing else.
+     *
+     * Split out of validatePw() because proving who someone is and giving
+     * them a browser session are two different things, and only one of them
+     * belongs to a caller that has no browser. The iPXE boot menu and
+     * service/ipxe/advanced.php both want a yes/no about a credential; they
+     * went through validatePw(), which unconditionally started a PHP session
+     * and stamped $_SESSION['FOG_USER'] -- so a PXE menu login minted a
+     * server-side authenticated session that nothing would ever present a
+     * cookie for. Harmless-looking, but it is an authenticated session
+     * created by a request that cannot hold one.
+     *
+     * No session, no cookies, no login history entry: passwordValidate()
+     * touches none of those with $remember false, which is what makes this
+     * split clean rather than a reimplementation.
+     *
+     * @param string $username the username
+     * @param string $password the password
+     *
+     * @return self populated on success, an invalid User otherwise
+     */
+    public function authenticate($username, $password)
+    {
+        if (!$this->passwordValidate($username, $password, false)) {
+            return new self(0);
+        }
+        return $this;
+    }
+    /**
+     * How this session was established, or '' when there is no session.
+     *
+     * Read this rather than users.uAuthSource when the question is about the
+     * REQUEST. uAuthSource is a property of the ACCOUNT -- where its identity
+     * lives -- and the two genuinely differ: an account homed in LDAP or an
+     * IdP can still be carrying a local password, and the point of asking is
+     * usually to find out which of the two got someone in just now.
+     *
+     * @return string
+     */
+    public static function sessionAuthSource()
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            return '';
+        }
+        return (string)($_SESSION['FOG_AUTH_SOURCE'] ?? '');
+    }
+    /**
+     * Reduce a caller-supplied auth source to something safe to record.
+     *
+     * Normalized, not trusted: the value reaches the history table and a
+     * session key, and a provider plugin supplies it. Anything that is not a
+     * plain slug is recorded as unknown rather than passed through, because
+     * "we do not know how this session was made" is a fact worth keeping and
+     * is safer than storing whatever was handed over.
+     *
+     * Public so it can be exercised without a database; nothing else calls it.
+     *
+     * @param string $source The value as supplied.
+     *
+     * @return string
+     */
+    public static function normalizeAuthSource($source)
+    {
+        $source = strtolower(trim((string)$source));
+        if (!preg_match('#^[a-z0-9][a-z0-9_-]{0,31}$#', $source)) {
+            return self::AUTH_SOURCE_UNKNOWN;
+        }
+        return $source;
+    }
+    /**
+     * Puts this account's preferred language into the session.
+     *
+     * Into the SESSION, because that is the only place a request's language
+     * can come from: commons/text.php builds $foglang before LoadGlobals
+     * knows who is signed in, and Initiator reads $_SESSION['FOG_LANG'] for
+     * that. So this is called where a session becomes this account's (a
+     * sign-in, a remember-me return, a save of the preference), and the
+     * page after it is in the chosen language.
+     *
+     * No preference means FOG_DEFAULT_LOCALE, the language the login page
+     * is shown in. A store that cannot be read is not a reason to refuse a
+     * sign-in, so it also means the default.
+     *
+     * @return void
+     */
+    public function applyLanguagePref(): void
+    {
+        if (!$this->isValid()) {
+            return;
+        }
+        $lang = '';
+        try {
+            $lang = trim(
+                (string)(new UserPrefManager())->fetch(
+                    (int)$this->get('id'),
+                    self::LANGUAGE_PREF
+                )
+            );
+        } catch (\Throwable $e) {
+            // \Throwable, not \Exception: this runs inside every sign-in,
+            // and an Error from the read must not refuse one.
+        }
+        \Initiator::language(
+            '' !== $lang ? $lang : (string)self::getSetting('FOG_DEFAULT_LOCALE')
+        );
+    }
+    /**
+     * Turns an already-proven identity into a logged-in browser session.
+     *
+     * The other half of the authenticate() split. Everything here needs a
+     * session to exist and a browser to carry it, so nothing here may run
+     * for the iPXE callers.
+     *
+     * $source records WHICH mechanism proved the identity, and it exists for
+     * two later jobs rather than for its own sake. Audit: "logged in" in the
+     * history table cannot presently distinguish a password from an identity
+     * provider, so an install adopting SSO loses the ability to answer how
+     * someone got in. Break-glass: an IdP outage must leave local password
+     * login working, and the checks that guarantee that need to be able to
+     * count sessions by how they were made, not by what the account looks
+     * like.
+     *
+     * Defaults to 'password' so every existing caller -- validatePw() and
+     * whatever third-party code calls it -- keeps the meaning it already had.
+     *
+     * @param string $source Slug naming the mechanism, e.g. 'password', 'oidc'.
+     *
+     * @return self
+     */
+    public function establishSession($source = self::AUTH_SOURCE_PASSWORD)
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            session_start();
+        }
+        $source = self::normalizeAuthSource($source);
+        /*
+         * The provider-facing half of the API-only refusal. A provider that
+         * proves an identity by its own means never reaches
+         * passwordValidate() -- OIDC calls straight in here -- so without
+         * this an API-only account would still get a browser session from
+         * any configured identity provider.
+         *
+         * Throws rather than returning an invalid user because the callers
+         * differ in what they do with a return value and agree on what they
+         * do with an exception: OIDC's flow ignores the return entirely and
+         * wraps the whole callback in a catch that shows the message, and
+         * ProcessLogin::loginPost() does the same. A quiet return would be
+         * a sign-in that appears to succeed and lands nowhere.
+         */
+        if ($this->isAPIOnly()) {
+            throw new \Exception(
+                _('This account is for API access only and cannot sign in.')
+            );
+        }
+        if (self::$FOGUser->isValid()) {
+            $type = self::$FOGUser->get('type');
+            self::$HookManager->processEvent(
+                'USER_TYPE_HOOK',
+                ['type' => &$type]
+            );
+            $this
+                ->set('id', self::$FOGUser->get('id'))
+                ->set('name', self::$FOGUser->get('name'))
+                ->set('password', '', true)
+                ->set('type', $type);
+        }
+        /*
+         * Gate A of the role network restriction (see networkAllows()).
+         * AFTER the block above, deliberately: that block can replace this
+         * object's id with self::$FOGUser's, and the id written into the
+         * session on the next line is the account that must be tested.
+         * Testing before it would test an account that never gets the
+         * session. Every session is made here, whichever provider vouched
+         * for the identity, so one check covers the password form and OIDC.
+         * Throws for the same reason the API-only refusal does: OIDC's
+         * callback ignores a return value and shows an exception's message.
+         *
+         * Recorded as a failed login, so the refusal sits beside every other
+         * one. A refused sign-in also leaves no remember-me row behind,
+         * because validatePw() issues that only after this returns.
+         */
+        if (!$this->networkAllows(self::requestAddress())) {
+            self::_auditLoginFailure((string)$this->get('name'), $this);
+            throw new \Exception(
+                _('Your role does not allow sign-in from this network.')
+            );
+        }
+        $_SESSION['FOG_USER'] = $this->get('id');
+        $_SESSION['FOG_AUTH_SOURCE'] = $source;
+        // Every sign-in comes through here, so this is where the account's
+        // preferred language replaces the default the login page was shown
+        // in.
+        $this->applyLanguagePref();
+        // Every successful session is made here -- the password form through
+        // validatePw(), OIDC through the plugin, any future provider the
+        // same way -- so this is the one call that records a login for all
+        // of them. AFTER the stamp above, so Audit reads the source this
+        // session was actually made with rather than the one it replaced.
+        Audit::record(
+            [
+                'type' => Audit::LOGIN,
+                'outcome' => Audit::ALLOWED,
+                'subjectType' => 'user',
+                'subjectID' => (int)$this->get('id'),
+                'subjectLabel' => (string)$this->get('name'),
+                'createdBy' => (string)$this->get('name'),
+                'authSource' => $source,
+                'renderable' => 1
+            ]
+        );
+        // Tell them if an administrator viewed their account since they were
+        // last here (ADR 0033). AFTER the login row above, deliberately: the
+        // query bounds on the newest auth.login for this user, so writing it
+        // first is what stops this login from being compared against itself
+        // and re-announcing the same visit at every sign-in.
+        //
+        // A toast rather than a mail or a banner, because setMessage()
+        // survives the redirect the login is about to do and needs no new
+        // delivery mechanism. Off if FOG_IMPERSONATION_NOTIFY says so; the
+        // audit row is written either way.
+        Identity::notifyViewed((int)$this->get('id'));
+        self::log(
+            sprintf(
+                '%s %s (%s).',
+                $this->get('name'),
+                _('user successfully logged in'),
+                $source
+            ),
+            0,
+            0,
+            0,
+            $this
+        );
+        $this->_isLoggedIn();
+        return $this;
+    }
+    /**
+     * Validates only the user and password
+     *
+     * Authenticates AND establishes a session, which is what every existing
+     * caller expects. Kept whole so third-party callers keep working; the
+     * two halves are available separately above.
+     *
+     * @param string $username the username
+     * @param string $password the password
+     * @param bool   $remember Are we remembering user?
+     *
+     * @return object
+     */
+    public function validatePw(
+        $username,
+        $password,
+        $remember = false
+    ) {
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            session_start();
+        }
+        /**
+         * Test the username for funky characters and return
+         * immediately if found.
+         */
+        $test = preg_match(
+            self::PATTERN,
+            $username
+        );
+        // $remember is passed as false: the remember-me credential is issued
+        // below, after establishSession() has accepted the sign-in, so a
+        // sign-in refused by the role network gate leaves none behind.
+        if ($this->passwordValidate($username, $password, false)) {
+            if (!$test) {
+                return new self(0);
+            }
+            $session = $this->establishSession();
+            if ($remember) {
+                $this->_issueRememberMe();
+            }
+            return $session;
+        }
+        self::log(
+            sprintf(
+                '%s %s.',
+                $this->get('name'),
+                _('user failed to login')
+            ),
+            0,
+            0,
+            0,
+            $this
+        );
+        self::$EventManager->notify(
+            'LoginFail',
+            ['Failure' => $username]
+        );
+        self::$HookManager->processEvent(
+            'LoginFail',
+            [
+                'username' => &$username,
+                'password' => &$password
+            ]
+        );
+        return $this;
+    }
+    /**
+     * Sets the passed value
+     *
+     * @param string $key      the key to set
+     * @param mixed  $value    the value to set
+     * @param bool   $override to override the setter
+     *
+     * @return object
+     */
+    public function set(
+        $key,
+        $value,
+        $override = false
+    ) {
+        if ($this->key($key) == 'password'
+            && !$override
+        ) {
+            $value = self::generateHash($value);
+        }
+        return parent::set($key, $value);
+    }
+    /**
+     * Tests if an object is valid
+     *
+     * @return bool
+     */
+    public function isValid()
+    {
+        if ($this->get('id') < 1) {
+            return false;
+        }
+        if (!$this->get('name')) {
+            return false;
+        }
+        return true;
+    }
+    /**
+     * Returns this user if logged in, else an invalid User(0).
+     *
+     * An OBJECT either way, so it is always truthy: test the result's
+     * isValid(), never the return itself.
+     *
+     * @return User
+     */
+    public function isLoggedIn()
+    {
+        return $this->_isLoggedIn() ? $this : new User(0);
+    }
+    /**
+     * Tests if user is logged in
+     *
+     * @return bool
+     */
+    private function _isLoggedIn()
+    {
+        if (!$this->isValid() || session_status() !== PHP_SESSION_ACTIVE) {
+            return false;
+        }
+        /*
+         * The API-only refusal and Gate B of the role network restriction,
+         * for a session this request did not create: a remember-me cookie
+         * that ProcessLogin::processMainLogin() replays without ever calling
+         * establishSession(), minted before the flag was set or from another
+         * address. ProcessLogin acts on this return; LoadGlobals runs the
+         * same test for an existing session.
+         */
+        if (!$this->sessionPermittedHere()) {
+            return false;
+        }
+        $keys = [
+            'FOG_ALWAYS_LOGGED_IN',
+            'FOG_INACTIVITY_TIMEOUT',
+            'FOG_REGENERATE_TIMEOUT'
+        ];
+        list(
+            $ali,
+            $ist,
+            $rst
+        ) = self::getSetting($keys);
+        if (!isset($_SESSION['sessioncreated'])) {
+            // First authenticated request in this session (fresh login or
+            // remember-me auto-login). Stamp the creation time now so the
+            // regenerate cadence is measured from here. Without this the
+            // unset case fell through to time()-0, which dwarfs regenTime
+            // and forced a regeneration on every brand-new session.
+            $_SESSION['sessioncreated'] = time();
+        }
+        $authTime = time() - $_SESSION['sessioncreated'];
+        $regenTime = $rst * 60 * 60;
+        if ($authTime > $regenTime) {
+            // Rotate the session ID to prevent fixation. Pass false so the
+            // old session is NOT deleted immediately: FOG pages fire many
+            // AJAX requests in parallel, and any sibling still carrying the
+            // previous cookie would otherwise land on a deleted ID and --
+            // with session.use_strict_mode -- be handed a new empty session,
+            // silently logging the user out. The old session expires via gc.
+            // Note: session_regenerate_id() returns bool, not the new ID.
+            session_regenerate_id(false);
+            $_SESSION['sessioncreated'] = time();
+
+            $id = filter_input(INPUT_COOKIE, 'foguserauthid');
+            $userauth = new UserAuth($id);
+            if ($userauth->isValid()) {
+                // Do NOT rotate the remember-me secret here. FOG fires many
+                // AJAX requests in parallel; when several cross this 30-minute
+                // regenerate boundary at once, each one used to mint a fresh
+                // selector/password and overwrite the single userAuths row --
+                // desyncing the browser cookie from the stored hash, so the
+                // next remember-me auto-login failed password_verify() and
+                // silently logged the user out. The secret is now rotated only
+                // at a real login. Here we merely slide the 2-day expiry
+                // forward, re-using the existing cookie values so concurrent
+                // requests stay idempotent (same secret, only the expiry moves).
+                $password = filter_input(INPUT_COOKIE, 'foguserauthpass');
+                $selector = filter_input(INPUT_COOKIE, 'foguserauthsel');
+                if ($password && $selector) {
+                    $cookieexp = self::niceDate()->getTimestamp()
+                        + (2 * 24 * 60 * 60);
+                    $expire = self::niceDate()
+                        ->setTimestamp($cookieexp)
+                        ->format('Y-m-d H:i:s');
+                    self::setAuthCookie('foguserauthpass', $password, $cookieexp);
+                    self::setAuthCookie('foguserauthsel', $selector, $cookieexp);
+                    self::setAuthCookie('foguserauthid', $userauth->get('id'), $cookieexp);
+                    $userauth
+                        ->set('expire', $expire)
+                        ->save();
+                }
+            }
+        }
+        if (!isset($_SESSION['FOG_USER'])) {
+            $_SESSION['FOG_USER'] = $this->get('id');
+        }
+        if (!$ali) {
+            $timeout = $ist * 60 * 60;
+            if (!isset($lastactivity)) {
+                $lastactivity = 0;
+            }
+            if (isset($_SESSION['lastactivity'])) {
+                $lastactivity = time() - $_SESSION['lastactivity'];
+            }
+            // Never re-trip the inactivity redirect on the logout/login
+            // requests themselves. Page is constructed (and calls back into
+            // isLoggedIn) before index.php runs the logout handler, so firing
+            // here would redirect to node=logout again before logout() ever
+            // runs -- an infinite node=logout loop that also prevents the
+            // preserved "Session Expired" toast from ever reaching login.
+            $node = filter_input(INPUT_GET, 'node');
+            // A valid remember-me cookie for THIS user outranks the idle
+            // timeout. The logout below clears the foguserauth* cookies, so
+            // without this check Remember Me lasted only until the first
+            // idle hour (forum 18315). It went unseen while PHP's 24-minute
+            // session GC deleted the session first: the cookie replay in
+            // ProcessLogin then signed the user back in silently. #1306 gave
+            // FOG its own 86400s session store, so the session now outlives
+            // the timeout and this branch fires first.
+            if ($lastactivity > $timeout
+                && !in_array($node, ['logout', 'login'], true)
+                && !$this->_rememberMeCookieHolds()
+            ) {
+                self::setMessage(
+                    _('You were logged out due to inactivity.'),
+                    _('Session Expired'),
+                    'warning'
+                );
+                self::redirect('../management/index.php?node=logout');
+                // redirect() returns for a service request. Falling through
+                // used to accept the idle session and reset lastactivity, so
+                // one such request revived it for every request after
+                // (GHSA-vxpq-fhqw-cff2). An expired session is not logged in.
+                return false;
+            }
+        }
+        $_SESSION['lastactivity'] = time();
+        return true;
+    }
+    /**
+     * Does the request carry a valid remember-me cookie for this user?
+     *
+     * @return bool
+     */
+    private function _rememberMeCookieHolds()
+    {
+        // $_COOKIE, not filter_input(): Initiator::sanitizeItems() has
+        // already cleaned it, and filter_input() reads the raw request,
+        // which a CLI test cannot supply. That is what lets
+        // tests/remember-me-outlives-inactivity.test.php run this path.
+        // The regenerate branch above keeps its filter_input() reads; this
+        // fix does not change that path.
+        $id = (int)($_COOKIE['foguserauthid'] ?? 0);
+        if ($id < 1) {
+            return false;
+        }
+        return (new UserAuth($id))->matches(
+            (int)$this->get('id'),
+            (string)($_COOKIE['foguserauthsel'] ?? ''),
+            (string)($_COOKIE['foguserauthpass'] ?? '')
+        );
+    }
+    /**
+     * Perform logout cleanup
+     *
+     * Returns where the browser should go next, which is normally nothing --
+     * the caller then uses its own default. A USER_LOGGING_OUT listener may
+     * set it to send the browser somewhere else instead, and the one case
+     * that needs this is an external identity provider: destroying FOG's
+     * session leaves the provider's SSO session untouched, so clicking the
+     * provider button again signs straight back into the same account and
+     * there is no way to become somebody else (fog-plugins#15). Ending that
+     * session is a redirect to the provider's end_session_endpoint, and
+     * only the plugin that started the session knows the URL.
+     *
+     * The hook runs BEFORE the session is destroyed on purpose: whatever a
+     * listener needs to build that URL -- an id_token_hint, the endpoint it
+     * cached at sign-in -- is in $_SESSION, and a moment later it is not.
+     *
+     * A listener that sets nothing changes nothing, so this is inert on an
+     * install with no such plugin.
+     *
+     * @return string somewhere to redirect, or '' for the caller's default
+     */
+    public function logout()
+    {
+        $redirect = '';
+        self::$HookManager
+            ->processEvent(
+                'USER_LOGGING_OUT',
+                ['redirect' => &$redirect]
+            );
+        // BEFORE the identity is cleared below. set('id', 0) three lines
+        // down empties the object, so a record written after it says a
+        // nameless nobody logged out.
+        Audit::record(
+            [
+                'type' => Audit::LOGOUT,
+                'outcome' => Audit::ALLOWED,
+                'subjectType' => 'user',
+                'subjectID' => (int)$this->get('id'),
+                'subjectLabel' => (string)$this->get('name'),
+                'createdBy' => (string)$this->get('name'),
+                'renderable' => 1
+            ]
+        );
+        // Clear all the cookies
+        self::clearAuthCookie();
+
+        // Unset the user item.
+        $this
+            ->set('id', 0)
+            ->set('name', '')
+            ->set('password', '', true);
+
+        // If the session is already gone, return. Still hands back whatever
+        // the hook asked for: a listener that recorded its provider's
+        // end-session URL from a cookie rather than the session is still
+        // owed the redirect, and silently dropping it here would make single
+        // logout work or not depending on session state.
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            return $redirect;
+        }
+        // Preserve any queued flash messages across the session rebuild so
+        // they can toast on the login page after we redirect (e.g. the
+        // "logged out due to inactivity" notice).
+        $messages = self::getMessage();
+        // Destroy session
+        session_unset();
+        session_destroy();
+        session_write_close();
+        session_start();
+        $_SESSION = [];
+        if ($messages) {
+            $_SESSION['FOG_MESSAGES'] = $messages;
+        }
+        return $redirect;
+    }
+
+    /**
+     * Emit a remember-me auth cookie with hardened attributes.
+     *
+     * HttpOnly keeps it out of JS, SameSite=Lax blocks CSRF-style
+     * cross-site sends while still allowing top-level navigation
+     * (so auto-login on a fresh page load still works), and Secure is
+     * only set when the request is HTTPS so plain-HTTP LAN installs are
+     * not broken. Path/domain are left at the default so the cookie
+     * scope matches the prior positional-setcookie behavior.
+     *
+     * @param string $name     the cookie name
+     * @param string $value    the cookie value
+     * @param int    $cookieexp the expiry timestamp
+     *
+     * @return void
+     */
+    private static function setAuthCookie($name, $value, $cookieexp)
+    {
+        $secure = !empty($_SERVER['HTTPS'])
+            && strtolower((string)$_SERVER['HTTPS']) !== 'off';
+        setcookie(
+            $name,
+            (string)$value,
+            [
+                'expires' => $cookieexp,
+                'httponly' => true,
+                'secure' => $secure,
+                'samesite' => 'Lax',
+            ]
+        );
+    }
+
+    /**
+     * If the user has a friendly name, this will return the friendly name of the user.
+     * Otherwise, it will return their username.
+     *
+     * @return string
+     */
+    public function getDisplayName()
+    {
+        $displayName = $this->get('display');
+        if (!empty($displayName) && isset($displayName)) {
+            return $displayName;
+        }
+
+        return $this->get('name');
+    }
+    /**
+     * Does this user hold the given permission?
+     *
+     * @param string|null $perm permission string (e.g. 'host.edit')
+     *
+     * @return bool
+     */
+    public function can($perm)
+    {
+        return Authorization::can($perm, (int)$this->get('id'));
+    }
+    /**
+     * Stores the user, syncing role associations when loaded.
+     * assocSetter no-ops unless 'roles' has been loaded/set, so save
+     * paths that never touch roles (e.g. password migration) are safe.
+     *
+     * A brand new user is put in the catch-all site, but only while no real
+     * site exists. Schema step 333 enrolled every account that was on the
+     * server the day it upgraded; without this the next account created
+     * would be the only one on that server in no site at all, and site
+     * scope is deny-all, so it would see nothing. That asymmetry -- every
+     * old account works, every new one is blank -- is the bug. Once an
+     * admin has created a real site, which sites a new user belongs to is
+     * their decision and defaulting it to "all of them" would be an
+     * access-control call made by accident, so the gate stays.
+     *
+     * It lives here rather than in the creation pages because two of the
+     * four creation paths involve nobody clicking anything: a REST POST and
+     * the ldap plugin auto-provisioning on first login. FOGController::save
+     * fires no event, so a hook could not have covered them either.
+     *
+     * @return bool
+     */
+    public function save()
+    {
+        $this->_assertAuthSourceKeepsBreakGlass();
+        $this->_assertApiOnlyKeepsInteractiveLogin();
+        // Captured before the save, because that is what stamps the id on.
+        $isNew = (int)$this->get('id') < 1;
+        // Propagate a failed write rather than reporting success; the
+        // association work below has no row to attach to either. See
+        // tests/save-propagates-failure.test.php.
+        if (!parent::save()) {
+            return false;
+        }
+        if ($isNew && !SiteScope::sitesInUse()) {
+            SiteScope::joinCatchAll((int)$this->get('id'));
+        }
+        return $this
+            ->assocSetter('RoleUser', 'role')
+            ->assocSetter('UserGroupMember', 'usergroup', true)
+            ->load();
+    }
+    /**
+     * Refuses to hand the last local administrator to a directory.
+     *
+     * Writing users.uAuthSource takes local password login away from the
+     * account it is written to (see passwordValidate() above). Doing that to
+     * the last administrator who still has one leaves the install reachable
+     * only while its identity provider is: an outage, an expired client
+     * secret or a mistyped issuer then locks everybody out of their own
+     * server, with no way back in that does not involve the database.
+     *
+     * It sits on save() rather than on each caller because there are three
+     * ways to get here and they have nothing in common: a REST
+     * PUT /fog/user/{id} (uAuthSource is an ordinary field and is not in
+     * Route::$serverOwnedFields), a plugin's own set()/save(), and the CSV
+     * import. Guarding the write is what makes it a standing property
+     * instead of something each new caller has to remember. Delete is
+     * covered separately, by Authorization::assertAdminRemainsAfterDelete().
+     *
+     * Neither bundled auth plugin can reach this: LDAP returns early for an
+     * account that exists and is not already its own, and OIDC stamps only
+     * accounts it created itself. It is the deliberate administrative paths
+     * that were open.
+     *
+     * @throws Exception when the last local administrator would be lost
+     * @return void
+     */
+    private function _assertAuthSourceKeepsBreakGlass()
+    {
+        $id = (int)$this->get('id');
+        /*
+         * A row with no id yet is a new account, which cannot take a login
+         * away from anybody. It cannot quietly become an update either:
+         * users.uName carries a plain KEY and not a UNIQUE one, so there is
+         * no INSERT ... ON DUPLICATE KEY UPDATE by name to ride in on, and
+         * the CSV import refuses a name that already exists before it gets
+         * this far.
+         */
+        if ($id < 1 || !$this->isDirty('authsource')) {
+            return;
+        }
+        $pending = trim((string)$this->get('authsource'));
+        // Clearing it only ever gives an account its password back.
+        if ('' === $pending) {
+            return;
+        }
+        /*
+         * No need to read the stored value to spot a no-op: an account that
+         * is already external stays external under the simulated change, so
+         * the answer is the same with and without it and the assertion
+         * passes. That covers a round-tripping PUT and a re-stamp from one
+         * provider to another without a second query.
+         */
+        Authorization::assertLocalAdminRemains(
+            ['authSources' => [$id => $pending]]
+        );
+    }
+    /**
+     * Refuses to take the last administrator anybody signs in as.
+     *
+     * Writing users.uAPIOnly takes the UI away from the account it is
+     * written to (see isAPIOnly() above). Doing that to the last
+     * administrator who can still reach the UI leaves the install
+     * administrable only over REST -- which is fine if a token already
+     * exists, and a brick if one does not, because issuing one takes a UI
+     * session. The failure mode this is really guarding is the ordinary
+     * one: ticking the box on your own account.
+     *
+     * It sits on save() for the same reason the auth-source guard does:
+     * uAPIOnly is an ordinary field and is not in Route::$serverOwnedFields,
+     * so a REST PUT /fog/user/{id}, a plugin's own set()/save() and the CSV
+     * import all reach it and have nothing in common. Guarding the write is
+     * what makes it a standing property rather than something each new
+     * caller has to remember. Delete is covered separately, by
+     * Authorization::assertAdminRemainsAfterDelete().
+     *
+     * @throws Exception when the last interactive administrator would be lost
+     * @return void
+     */
+    private function _assertApiOnlyKeepsInteractiveLogin()
+    {
+        $id = (int)$this->get('id');
+        /*
+         * A row with no id yet is a new account, which cannot take a login
+         * away from anybody -- the same reasoning as the auth-source guard,
+         * and it holds here for the same reason: users.uName carries a plain
+         * KEY and not a UNIQUE one, so there is no INSERT ... ON DUPLICATE
+         * KEY UPDATE by name for an update to ride in on.
+         */
+        if ($id < 1 || !$this->isDirty('apionly')) {
+            return;
+        }
+        // Clearing it only ever gives an account its sign-in back.
+        if (!$this->isAPIOnly()) {
+            return;
+        }
+        Authorization::assertInteractiveAdminRemains(
+            ['apiOnly' => [$id => true]]
+        );
+    }
+    /**
+     * Adds roles to the user.
+     *
+     * @param array $addArray the roles to add
+     *
+     * @return object
+     */
+    public function addRole($addArray)
+    {
+        return $this->addRemItem(
+            'roles',
+            (array)$addArray,
+            'merge'
+        );
+    }
+    /**
+     * Removes roles from the user.
+     *
+     * @param array $removeArray the roles to remove
+     *
+     * @return object
+     */
+    public function removeRole($removeArray)
+    {
+        return $this->addRemItem(
+            'roles',
+            (array)$removeArray,
+            'diff'
+        );
+    }
+    /**
+     * Loads the user's roles.
+     *
+     * @return void
+     */
+    protected function loadRoles()
+    {
+        $this->set(
+            'roles',
+            (array)Route::getIds(
+                'roleuserassociation',
+                ['userID' => $this->get('id')],
+                'roleID'
+            )
+        );
+    }
+    /**
+     * Adds the user to the given groups.
+     *
+     * @param array $addArray the group ids to add
+     *
+     * @return object
+     */
+    public function addGroup($addArray)
+    {
+        return $this->addRemItem(
+            'usergroups',
+            (array)$addArray,
+            'merge'
+        );
+    }
+    /**
+     * Removes the user from the given groups.
+     *
+     * @param array $removeArray the group ids to remove
+     *
+     * @return object
+     */
+    public function removeGroup($removeArray)
+    {
+        return $this->addRemItem(
+            'usergroups',
+            (array)$removeArray,
+            'diff'
+        );
+    }
+    /**
+     * Loads the groups this user belongs to.
+     *
+     * @return void
+     */
+    protected function loadUsergroups()
+    {
+        $this->set(
+            'usergroups',
+            (array)Route::getIds(
+                'usergroupmember',
+                ['userID' => $this->get('id')],
+                'usergroupID'
+            )
+        );
+    }
+    /**
+     * Removes the item from the database.
+     *
+     * @param string $key the key to remove
+     *
+     * @return object
+     */
+    public function destroy($key = 'id')
+    {
+        // Funnel through the cascade authority so user-keyed associations
+        // (native roleUserAssoc, site plugin siteUserAssoc)
+        // are cleared via DELETEMASS_API on every delete path. deletemass also
+        // deletes the user row; the trailing parent::destroy() is a harmless
+        // no-op that preserves the audit-log/history entry.
+        Route::deletemass('user', ['id' => $this->get('id')]);
+        return parent::destroy($key);
+    }
+}

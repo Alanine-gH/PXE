@@ -1,0 +1,27 @@
+#!/usr/bin/php -q
+<?php
+/**
+ * FOGSnapinHash service to get the hash of snapins in FOG
+ *
+ * PHP version 5
+ *
+ * @category FOGSnapinHash
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+/**
+ * FOGSnapinHash service to get the hash of snapins in FOG
+ *
+ * @category FOGSnapinHash
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+require dirname(realpath(__FILE__)).'/../etc/config.php';
+require dirname(realpath(__FILE__)).'/../lib/service_lib.php';
+service_persist('FOGSnapinHash');
+\FOG\Base\FOGCore::getClass('SnapinHash')->run();

@@ -1,0 +1,27 @@
+#!/usr/bin/php -q
+<?php
+/**
+ * FOGScheduler service to start scheduled tasks in FOG
+ *
+ * PHP version 5
+ *
+ * @category FOGScheduler
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+/**
+ * FOGScheduler service to start scheduled tasks in FOG
+ *
+ * @category FOGScheduler
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+require dirname(realpath(__FILE__)).'/../etc/config.php';
+require dirname(realpath(__FILE__)).'/../lib/service_lib.php';
+service_persist('FOGTaskScheduler');
+\FOG\Base\FOGCore::getClass('TaskScheduler')->run();

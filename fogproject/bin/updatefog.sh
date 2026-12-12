@@ -1,0 +1,430 @@
+#!/bin/bash
+#
+#  FOG is a computer imaging solution.
+#  Copyright (C) 2007  Chuck Syperski & Jian Zhang
+#
+#   This program is free software: you can redistribute it and/or modify
+#   it under the terms of the GNU General Public License as published by
+#   the Free Software Foundation, either version 3 of the License, or
+#    any later version.
+#
+#   This program is distributed in the hope that it will be useful,
+#   but WITHOUT ANY WARRANTY; without even the implied warranty of
+#   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#   GNU General Public License for more details.
+#
+#   You should have received a copy of the GNU General Public License
+#   along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+# Moves an existing FOG install's working copy to another commit, then runs the
+# installer against it.
+#
+# THAT IS THE WHOLE JOB, and the narrowness is deliberate. This script used to
+# also back up the files installfog.sh's asset sync overwrites, restore them
+# afterward, and git-revert the checkout when the install failed. All of that
+# is gone:
+#
+#   * The backup and restore moved INTO installfog.sh -- see
+#     backupPreservedCustomizations/restorePreservedCustomizations in
+#     lib/common/functions.sh. Living here meant a bare `./installfog.sh`
+#     upgrade, which is how most people upgrade, got no protection at all.
+#
+#   * The automatic revert went with them. installfog.sh now NAMES the commit
+#     to go back to when a run fails (offerRevert) and leaves the decision to
+#     the admin -- reverting meant re-running the installer on a box that had
+#     just failed one, which is the least predictable moment to do the most
+#     invasive thing. bin/restorekernel.sh covers the kernels; bin/revertfog.sh
+#     covers a 1.5 rollback.
+#
+#   * Channel persistence moved to installfog.sh's --channel, which this
+#     forwards. Doing it here meant writing .fogsettings BEFORE the checkout so
+#     the child installer would not re-read the old value and write it back --
+#     a sequencing trick that stops being needed once the installer owns the key.
+#
+# What is left is the one thing installfog.sh genuinely cannot do for itself:
+# change which commit it is about to install.
+# Resolved BEFORE the cd, and kept: the self-copy below reads this path, and
+# $0 is whatever the caller typed. Invoked as `bash bin/updatefog.sh` from the
+# repository root -- or from a cron entry with a relative path -- $0 is
+# `bin/updatefog.sh`, which stops resolving the moment this cd happens.
+selfpath=$(readlink -f "$BASH_SOURCE")
+bindir=$(dirname "$selfpath")
+cd $bindir
+workingdir=$(pwd)
+
+if [[ ! $EUID -eq 0 ]]; then
+    echo "FOG updates must be run as root user"
+    exit 1
+fi
+
+for sbindir in /usr/local/sbin /usr/sbin /sbin; do
+    [[ -d $sbindir ]] || continue
+    case ":${PATH}:" in
+        *:"${sbindir}":*) ;;
+        *) PATH="${PATH}:${sbindir}" ;;
+    esac
+done
+export PATH
+
+# Prints only. The caller picks the exit status, so an error path's own
+# `exit N` runs.
+usage() {
+    echo -e "Usage: $0 [-h?y] [--channel stable|patches|beta|rc] [--fos-channel release|latest] [--branch <name>] [--git-path </path>]"
+    echo -e "\t-h -? --help\t\tDisplay this info"
+    echo -e "\t      --channel\tUpdate channel to track: stable, patches, beta or rc"
+    echo -e "\t               \t\tdefaults to whatever this server already tracks."
+    echo -e "\t               \t\trc follows the newest published rc-* branch"
+    echo -e "\t               \t\tForwarded to installfog.sh, which records it"
+    echo -e "\t      --fos-channel\tWhich FOS kernel/init to download: release"
+    echo -e "\t               \t\t(the build matching this FOG release) or latest"
+    echo -e "\t               \t\t(the newest FOS build). Forwarded to"
+    echo -e "\t               \t\tinstallfog.sh, which records it"
+    echo -e "\t      --branch\tCheck out an arbitrary branch instead of a channel"
+    echo -e "\t               \t\t(e.g. to test a PR/feature branch). One-off: does"
+    echo -e "\t               \t\tnot change the tracked channel for future runs"
+    echo -e "\t      --git-path\tOverride the git checkout path this server records"
+    echo -e "\t-y    --yes\t\tSkip the confirmation prompt AND run the installer"
+    echo -e "\t               \t\tunattended (-Y). Without it the installer runs"
+    echo -e "\t               \t\tinteractively, which is what a 1.5 -> 1.6"
+    echo -e "\t               \t\tupgrade wants. Pass it from cron and the GUI"
+    echo -e "\n\tEvery other install option belongs to installfog.sh and is no"
+    echo -e "\tlonger mirrored here. Run it directly if you need one:"
+    echo -e "\t  cd ${bindir} && ./installfog.sh --help"
+    echo -e "\n\tWhat survives an update, and where to put customizations so"
+    echo -e "\tthey do: docs/SUPPORTED_CUSTOMIZATIONS.md"
+}
+
+shortopts="h?y"
+longopts="help,channel:,fos-channel:,branch:,git-path:,yes"
+optargs=$(getopt -o $shortopts -l $longopts -n "$0" -- "$@")
+[[ $? -ne 0 ]] && { usage; exit 1; }
+eval set -- "$optargs"
+
+# Kept before the option loop shifts them away: the re-exec below needs the
+# ORIGINAL arguments.
+origArgs=("$@")
+autoYes=""
+while :; do
+    case $1 in
+        -h | -\? | --help)
+            usage
+            exit 0
+            ;;
+        --channel)
+            schannel="$2"
+            shift 2
+            ;;
+        --fos-channel)
+            # GH-2369. Validated here, before the checkout moves anything.
+            if [[ ${2} == release || ${2} == latest ]]; then
+                sfoschannel="$2"
+            else
+                # No usage dump here: a typo under cron must exit non-zero
+                # so it does not read as a successful update.
+                echo "Error: --fos-channel requires one of: release, latest"
+                exit 1
+            fi
+            shift 2
+            ;;
+        --branch)
+            sbranch="$2"
+            shift 2
+            ;;
+        --git-path)
+            if [[ -n "${2}" && "${2}" == /* ]]; then
+                sgitpath="${2%/}"
+            else
+                echo "Error: --git-path requires an absolute path"
+                usage
+                exit 1
+            fi
+            shift 2
+            ;;
+        -y | --yes)
+            autoYes=1
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+    esac
+done
+
+# ---------------------------------------------------------------------------
+# Re-exec from a copy of this file, before going anywhere near git.
+#
+# This script replaces itself. gitUpdateToBranch() checks out a different
+# branch, which rewrites bin/updatefog.sh underneath a bash process that is
+# still reading it -- and bash reads a script incrementally, seeking by byte
+# offset, so a file that changes length mid-run makes it resume in the middle
+# of a different line. The failure is silent, arbitrary, and happens AFTER the
+# checkout has already succeeded: the server's code has moved and the process
+# driving the update is executing fragments.
+#
+# It is not hypothetical here. Every channel switch changes this file, and the
+# 1.5 -> 1.6 crossing changes it beyond recognition.
+#
+# So: copy, re-exec, and do the git work from a file nothing is going to
+# rewrite. FOG_UPDATE_RELAUNCHED marks the copy so it does not loop; the copy
+# removes itself on exit, not here, because it is the file being read.
+# ---------------------------------------------------------------------------
+if [[ -z $FOG_UPDATE_RELAUNCHED ]]; then
+    updateSelfCopy=$(mktemp -t fog-updatefog.XXXXXX) && cat "$selfpath" > "$updateSelfCopy" || {
+        # Removing it here too: mktemp may well have succeeded and the cat
+        # failed, which would otherwise leave an empty file in /tmp on every
+        # attempt.
+        [[ -n $updateSelfCopy ]] && rm -f "$updateSelfCopy"
+        echo " * Could not copy this script to a temporary location."
+        echo " | The update has to run from a copy, because checking out another"
+        echo " | branch rewrites this file while bash is still reading it."
+        exit 1
+    }
+    chmod +x "$updateSelfCopy"
+    FOG_UPDATE_RELAUNCHED=1 FOG_UPDATE_ORIGIN="$workingdir" \
+        FOG_UPDATE_COPY="$updateSelfCopy" exec bash "$updateSelfCopy" "${origArgs[@]}"
+fi
+[[ -n $FOG_UPDATE_COPY ]] && trap 'rm -f "$FOG_UPDATE_COPY"' EXIT
+# After the re-exec $bindir is the temp directory, so everything that has to
+# resolve against the CHECKOUT uses the original location instead.
+workingdir="${FOG_UPDATE_ORIGIN:-$workingdir}"
+cd "$workingdir"
+
+# The update log. Set AFTER the re-exec, so it lands in the checkout rather
+# than beside the temporary copy -- and before anything that writes to it:
+# gitUpdateToBranch redirects into $error_log, and with it unset that is a
+# redirect into a file named "".
+[[ ! -d ./error_logs/ ]] && mkdir -p ./error_logs >/dev/null 2>&1
+error_log="${workingdir}/error_logs/fog_update_error.log"
+: > "$error_log"
+
+
+# Un-exported on purpose: it inverts errorStat so a failed git step returns
+# control here instead of ending the process, and it must NOT leak into the
+# child installfog.sh, which needs errorStat to exit on failure as usual.
+exitFail=1
+
+. ../lib/common/functions.sh
+
+# Resolve which install this is updating -- same fog.conf pointer
+# installfog.sh itself reads (GH-850), so this always finds the same install
+# a fresh installfog.sh run on this box would.
+[[ -z $fogprogramdir && -r /etc/fog/fog.conf ]] && . /etc/fog/fog.conf
+[[ -z $fogprogramdir ]] && fogprogramdir="/opt/fog"
+fogprogramdir="${fogprogramdir%/}"
+
+if [[ ! -r "$fogprogramdir/.fogsettings" ]]; then
+    echo " * No existing FOG install found at $fogprogramdir (.fogsettings missing)."
+    echo " * updatefog.sh updates an EXISTING install -- run installfog.sh first."
+    exit 1
+fi
+
+# .fogsettings before config.sh (the opposite order installfog.sh uses on a
+# fresh install): there is always a prior install here, so its recorded
+# osid/osname/docroot/etc. should win over config.sh's first-run defaults,
+# not the other way around. linuxReleaseName_lower is derived from osname
+# rather than re-detected, since only doOSSpecificIncludes' per-distro
+# config.sh actually needs it here.
+. "$fogprogramdir/.fogsettings"
+# Before the first read of a renamed key. On a .fogsettings written by a
+# pre-GH-1120 installer FOG_os_name and FOG_os_id do not exist yet, and the
+# doOSSpecificIncludes below is -n guarded, so without this the distro config
+# is silently SKIPPED rather than failing loudly.
+migrateDeprecatedKeys
+linuxReleaseName_lower="${FOG_os_name,,}"
+. ../lib/common/config.sh
+[[ -n ${FOG_os_id} ]] && doOSSpecificIncludes >/dev/null
+. ../lib/common/update.sh
+
+[[ -n $sgitpath ]] && FOG_git_path="$sgitpath"
+
+# Forwarded to installfog.sh only when the admin actually asked for a channel,
+# so a plain re-run never restates one and cannot overwrite what the server
+# already holds.
+channelArgs=()
+
+if [[ -n $sbranch ]]; then
+    # --branch is a one-off deviation for testing, not a channel switch -- it
+    # deliberately leaves FOG_update_channel untouched, so a later run without
+    # --branch goes right back to tracking whatever channel was configured.
+    branch="$sbranch"
+    echo " * FOG Update"
+    echo "   Git path: ${FOG_git_path}"
+    echo "   Branch:   $branch (custom -- not a tracked channel)"
+    echo
+else
+    [[ -n $schannel ]] && FOG_update_channel="$schannel"
+
+    if [[ -z ${FOG_update_channel} ]]; then
+        echo " * No update channel configured for this server, and none given via --channel."
+        echo " * Pass --channel stable|patches|beta|rc, or --branch for a one-off checkout."
+        exit 1
+    fi
+
+    branch=$(channelToBranch "${FOG_update_channel}")
+    case $? in
+        0) ;;
+        2)
+            # A channel FOG knows, that has nothing to point at right now. Not
+            # the admin's mistake, so it must not read like one -- and it is a
+            # state that resolves on its own when the next RC or beta line is
+            # published. Points at stable, the one line that always exists.
+            if [[ $(normalizeChannel "${FOG_update_channel}") == beta ]]; then
+                echo " * No beta line is currently published, so the beta channel"
+                echo " | has nothing to check out. This is normal right after a release."
+            else
+                echo " * No release candidate is currently published, so the rc channel"
+                echo " | has nothing to check out. This is normal between releases."
+            fi
+            echo " |"
+            echo " | Track the stable line instead with --channel stable, or pass a"
+            echo " | specific branch with --branch."
+            exit 1
+            ;;
+        3)
+            # The remote refused the question, so nothing is known about what
+            # is published. Seen as root on a checkout with an SSH origin: root
+            # holds no key for it. Saying "none published" there is wrong.
+            rcremote=$(repoGit "${FOG_git_path}" remote get-url origin 2>/dev/null)
+            echo " * Could not ask ${rcremote:-the remote} which branch the ${FOG_update_channel} channel tracks."
+            echo " | git ls-remote failed: no network, or this user cannot authenticate"
+            echo " | to it. An SSH remote needs a key or an agent that root can use."
+            echo " |"
+            echo " | Check with: git ls-remote --heads ${rcremote:-<remote>}"
+            exit 1
+            ;;
+        *)
+            # Names the retired spellings too. They still WORK -- normalizeChannel
+            # folds them -- so anyone who reaches this line has a genuine typo, and
+            # the two vocabularies were confusable enough to be worth a sentence.
+            echo " * Unknown update channel: ${FOG_update_channel} (expected stable, patches, beta, or rc)"
+            echo " * The retired names staging and dev are still accepted, and mean patches and beta."
+            exit 1
+            ;;
+    esac
+
+    [[ -n $schannel ]] && channelArgs=(--channel "${FOG_update_channel}")
+
+    echo " * FOG Update"
+    echo "   Git path: ${FOG_git_path}"
+    echo "   Channel:  ${FOG_update_channel} ($branch)"
+    echo
+fi
+
+# Kept even though installfog.sh has a confirmation of its own, and even now
+# that the installer runs interactively and so actually shows it. The two ask
+# different questions at different moments: the checkout is THIS script's own
+# destructive act and happens before the installer runs at all, so by the time
+# installfog.sh asks anything the working copy has already moved. --yes skips
+# both.
+if [[ -z $autoYes ]]; then
+    # Refuse before asking, when there is nobody to ask.
+    #
+    # `read` gets EOF from cron or the GUI, confirmGo comes back empty, the
+    # catch-all arm below fired and this exited 0 -- so the caller recorded a
+    # successful update that never happened. A scheduled job reporting success
+    # forever is worse than one reporting a failure, because nobody looks at
+    # the first kind.
+    #
+    # The tty is tested by OPENING it, not by [[ -t 0 ]]: stdin can be
+    # redirected for perfectly ordinary reasons while a terminal is still
+    # there to prompt on, and /dev/tty exists in contexts where opening it
+    # fails with ENXIO.
+    if ! (exec < /dev/tty) 2>/dev/null; then
+        echo " * No terminal is available to confirm this update on, and --yes"
+        echo " | was not given, so nothing has been changed."
+        echo " |"
+        echo " | Pass -y/--yes to run unattended, which is what cron and the"
+        echo " | web UI should do."
+        exit 7
+    fi
+    echo -n " * Continue with this update? (Y/N) "
+    read confirmGo
+    case $confirmGo in
+        [Yy] | [Yy][Ee][Ss]) ;;
+        # A deliberate "no" is not a failure, so it stays exit 0. The EOF case
+        # above never reaches here.
+        [Nn] | [Nn][Oo])
+            echo " * Update canceled."
+            exit 0
+            ;;
+        *)
+            echo " * Answer not recognized -- update canceled."
+            exit 3
+            ;;
+    esac
+fi
+
+if ! gitUpdateToBranch "$branch"; then
+    echo " * Git update failed -- nothing was installed."
+    # SHOW it, do not just name it. errorStat's own non-exitFail path already
+    # tails the log for exactly this reason, and this path is the one an admin
+    # reaches most: the git error ("couldn't find remote ref", "would be
+    # overwritten by checkout") is the whole diagnosis, and naming a file makes
+    # them go and open it. exitFail is set here, so errorStat returned instead
+    # of doing this itself.
+    if [[ -s $error_log ]]; then
+        echo " |"
+        while IFS= read -r line; do
+            echo " | $line"
+        done < <(tail -n 5 "$error_log")
+        echo " |"
+    fi
+    echo " * Full log: $error_log"
+    exit 1
+fi
+
+# INTERACTIVE by default, and -Y only when the admin asked for unattended.
+#
+# It was unconditionally -Y, which is defensible for a same-line update where
+# .fogsettings already holds every answer -- and wrong for the case that
+# matters most, a 1.5 server crossing to 1.6. That upgrade meets settings the
+# old .fogsettings has never held, and -Y takes a default for each of them
+# without ever saying so. An unattended install is a thing to opt into, not the
+# thing that happens because you typed `updatefog.sh`.
+#
+# Teed rather than redirected, for the same reason: an install nobody can see
+# cannot be answered, and even under --yes a long upgrade that prints nothing
+# until it ends is worse for whoever is watching it. The log keeps everything
+# it kept before.
+#
+# Everything else the installer does -- the backups, the restores, recording
+# the channel, naming a commit to go back to if this fails -- is its own, and
+# is identical whether or not this script invoked it.
+yesFlag=()
+[[ -n $autoYes ]] && yesFlag=(-Y)
+# GH-2369: forwarded only when given, like --channel, so a plain run keeps the
+# FOS channel .fogsettings holds. The installer that runs is the one just
+# checked out, and a branch older than this option would refuse it as unknown
+# and fail the whole update. So ask that installer first, and say so plainly
+# when it cannot take the option.
+fosChannelArgs=()
+if [[ -n $sfoschannel ]]; then
+    if grep -q 'fos-channel:' "${FOG_git_path}/bin/installfog.sh" 2>/dev/null; then
+        fosChannelArgs=(--fos-channel "$sfoschannel")
+    else
+        echo " * The installer on ${branch} does not support --fos-channel yet."
+        echo " | Updating without it. The FOS channel is unchanged."
+        echo
+    fi
+fi
+# PIPESTATUS, not $?: piping into tee makes $? tee's status, which is 0 even
+# when the installer failed.
+(cd "${FOG_git_path}/bin" && bash installfog.sh "${yesFlag[@]}" "${channelArgs[@]}" "${fosChannelArgs[@]}" 2>&1 | tee -a "$error_log"; exit "${PIPESTATUS[0]}")
+installStatus=$?
+cd "$workingdir"
+
+if [[ $installStatus -eq 0 ]]; then
+    echo " * Update completed successfully."
+    exit 0
+fi
+
+# No revert. installfog.sh has already named the commit to go back to if there
+# is one worth naming (offerRevert) -- but it printed that into $error_log,
+# because this script redirects the child there, so say where to look.
+echo " * installfog.sh failed (exit $installStatus)."
+echo " * The system has NOT been reverted. See $error_log -- if the checkout"
+echo " | moved, the installer named the commit to reset to at the end of it."
+echo " | bin/revertupdate.sh reports the same, and can do the checkout and the"
+echo " | database restore for you."
+exit $installStatus

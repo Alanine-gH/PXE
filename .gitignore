@@ -1,0 +1,47 @@
+# AI 协作工作区临时目录
+#
+# 按项目协作约束（~/.dsh/AGENTS.md）：临时文件集中在 /temp/，
+# 对话归档在 /AI对话/，两者都不得进入版本控制。
+
+/temp/
+/AI对话/
+
+# 编辑器 / 系统
+#
+# .vs/ 是 Visual Studio 的索引缓存（146 MB 的 CodeChunks.db、
+# SemanticSymbols.db、*.vsidx），纯 IDE 生成物，不入库。
+.vs/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# 注意：/docs/ **入库**。
+#
+# 该目录是本次工作的核心交付物（缺陷修复记录、审计方法说明、文档索引），
+# 以及各子项目内的一键部署文档（*/docs/deployment/），需要提交。
+# 各子项目自带的 .gitignore 仍各自生效，不受此文件影响。
+
+# 各子项目是**独立的上游 git 仓库**，顶层仓库以普通目录方式收录。
+#
+# 这里排除各子目录内的 .git 元数据目录，让 Git 把它们当作**普通目录**
+# 处理——否则 Git 会把每个子项目存成一个 gitlink（模式 160000），只记录
+# 一个提交指针、**不收录文件内容**，克隆下来会得到 5 个空目录。
+#
+# 排除 .git 只是不把**元数据**放进顶层仓库；子目录里的 .git 目录本身
+# 依然留在磁盘上，所以在那 5 个子目录里执行 git log / git diff / git blame
+# 依然可用，各自的上游历史与本次补丁提交都完整保留。
+#
+# 下面的 .git.__pxetmp 是**暂存时临时改名用的**：顶层仓库要收录子目录的
+# 文件内容，就必须让 Git 在那一瞬间看不到子目录里的 .git；改完名再 add，
+# 改回来。改名期间元数据目录名变成 .git.__pxetmp，所以这里两条规则都要写。
+/clonezilla/.git/
+/drbl/.git/
+/fogproject/.git/
+/ipxe/.git/
+/rescuezilla/.git/
+/clonezilla/.git.__pxetmp/
+/drbl/.git.__pxetmp/
+/fogproject/.git.__pxetmp/
+/ipxe/.git.__pxetmp/
+/rescuezilla/.git.__pxetmp/

@@ -1,0 +1,34 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE VERSION\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2021-03-02 00:00+0000\n"
+"PO-Revision-Date: 2025-02-12 09:02+0000\n"
+"Last-Translator: ovl-1 <ovl-002@mailinator.com>\n"
+"Language-Team: Norwegian Bokmål <https://hosted.weblate.org/projects/"
+"rescuezilla/grub-boot/nb_NO/>\n"
+"Language: nb_NO\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=n != 1;\n"
+"X-Generator: Weblate 5.10-dev\n"
+
+msgid "Start Rescuezilla"
+msgstr "Start Rescuezilla"
+
+msgid "Graphical fallback mode"
+msgstr "Grafisk tilbakefallsmodus"
+
+msgid "Load USB into RAM"
+msgstr "Last USB inn i minne"
+
+msgid "Check USB for defects"
+msgstr "Kontroller USB for defekter"
+
+msgid "Enter BIOS Setup"
+msgstr "Gå inn i BIOS-oppsett"
+
+msgid "Memory test"
+msgstr "Minnetest"
+

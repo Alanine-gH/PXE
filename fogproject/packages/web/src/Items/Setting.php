@@ -1,0 +1,244 @@
+<?php
+/**
+ * The global settings class.
+ *
+ * PHP version 7.4+
+ *
+ * @category Setting
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\Items;
+
+use FOG\Base\FOGController;
+use FOG\Router\Route;
+use FOG\Util\DebugSshKeys;
+use FOG\Util\FirmwareApproval;
+use FOG\Util\PasswordPolicy;
+
+/**
+ * The global settings class.
+ *
+ * @category Setting
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+class Setting extends FOGController
+{
+    /**
+     * The setting table name.
+     *
+     * @var string
+     */
+    protected $databaseTable = 'globalSettings';
+    /**
+     * The setting fields and common names.
+     *
+     * @var array
+     */
+    protected $databaseFields = [
+        'id' => 'settingID',
+        'name' => 'settingKey',
+        'description' => 'settingDesc',
+        'value' => 'settingValue',
+        'category' => 'settingCategory'
+    ];
+    /**
+     * The required fields.
+     *
+     * @var array
+     */
+    protected $databaseFieldsRequired = [
+        'name'
+    ];
+    /**
+     * Saves the setting. The FOG_DEBUG_SSH_KEYS value is validated before the
+     * write. The audit runs after a successful write, and it covers a rename
+     * onto or away from that name, and a create that lands on the key row.
+     *
+     * The REST create and edit routes save through here. The FOG Settings
+     * page writes with insertBatch() and does the same two steps itself.
+     * The setting gives root SSH on every machine in a debug task (#2193).
+     *
+     * @throws \InvalidArgumentException code 400 when the keys do not parse
+     *
+     * @return bool|object false, or $this as parent::save() returns it
+     */
+    public function save()
+    {
+        $id = (int)$this->get('id');
+        // The stored row, read from the table: this object already holds the
+        // new name and value. A rename changes which row is the key setting,
+        // so the name before matters as well as the value.
+        $stored = $id > 0 ? new self($id) : null;
+        // The password pattern (#2513): FOG Settings checks it, and so does
+        // this, the writer for the REST create and edit routes. Only a new
+        // value is checked, so a value stored before the check does not
+        // block a rename or a description edit.
+        if (PasswordPolicy::PATTERN === trim((string)$this->get('name'))) {
+            // Trimmed, as FOGController::save() writes it: the value that
+            // is checked is the value that is stored.
+            $value = trim((string)$this->get('value'));
+            if (null === $stored || $value !== (string)$stored->get('value')) {
+                $error = PasswordPolicy::patternError($value);
+                if (null !== $error) {
+                    // 400, like DebugSshKeys: the caller sent a bad value.
+                    throw new \InvalidArgumentException($error, 400);
+                }
+            }
+        }
+        // The firmware approval mode (#2457, phase 3): FOG Settings checks
+        // it, and so does this, the writer for the REST create and edit
+        // routes. A value other than off or required is refused, so the API
+        // cannot store one. FirmwareApproval reads any other stored value as
+        // required.
+        if (FirmwareApproval::SETTING === trim((string)$this->get('name'))) {
+            $value = trim((string)$this->get('value'));
+            if (null === $stored || $value !== (string)$stored->get('value')) {
+                if (!FirmwareApproval::isValidMode($value)) {
+                    throw new \InvalidArgumentException(
+                        FirmwareApproval::SETTING . ' ' . _('must be off or required'),
+                        400
+                    );
+                }
+            }
+        }
+        // The new name is trimmed because parent::save() trims every string
+        // before it writes: " FOG_DEBUG_SSH_KEYS" is stored as the key name.
+        // A stored name was trimmed by that same writer, so it compares as is.
+        $isKeys = DebugSshKeys::SETTING === trim((string)$this->get('name'));
+        $storedIsKeys = null !== $stored
+            && DebugSshKeys::SETTING === (string)$stored->get('name');
+        if (!$isKeys && !$storedIsKeys) {
+            return parent::save();
+        }
+        if ($isKeys) {
+            $this->set('value', DebugSshKeys::normalize((string)$this->get('value')));
+        }
+        // The keys before the write. Renaming away: this row's keys. Saving
+        // under the key name: the keys the key row holds now, wherever it
+        // is. A create, or a rename of another row onto the name, lands on
+        // that row through ON DUPLICATE KEY UPDATE (settingKey is unique),
+        // so its keys are the ones replaced. No key row: no keys.
+        if ($storedIsKeys) {
+            $old = DebugSshKeys::normalizeStored((string)$stored->get('value'));
+        } else {
+            $old = (string)self::storedDebugSshKeys();
+        }
+        $new = $isKeys ? (string)$this->get('value') : '';
+        $saved = parent::save();
+        if (!$saved) {
+            return false;
+        }
+        DebugSshKeys::recordChange(
+            $old,
+            $new,
+            $id > 0 ? 'settings.edit' : 'settings.create'
+        );
+        return $saved;
+    }
+    /**
+     * The debug SSH keys the key row holds now.
+     *
+     * The SQL name filter only narrows the candidates: the column collation
+     * ignores case and trailing spaces. The loaded name is then compared
+     * exactly, as FOGBase::getSetting() reads it. Setting::save() and the
+     * REST delete (Route::deletemass()) both use this.
+     *
+     * @param array|null $ids only these setting ids; null for any row
+     *
+     * @return string|null the normalized keys, or null when no key row
+     *                     matches
+     */
+    public static function storedDebugSshKeys(?array $ids = null): ?string
+    {
+        $where = ['name' => DebugSshKeys::SETTING];
+        if (null !== $ids) {
+            // An empty id list would drop the id filter and match any row.
+            if (count($ids) < 1) {
+                return null;
+            }
+            $where['id'] = $ids;
+        }
+        foreach ((array)Route::getIds('setting', $where) as $rowId) {
+            $row = new self($rowId);
+            if (DebugSshKeys::SETTING === (string)$row->get('name')) {
+                return DebugSshKeys::normalizeStored((string)$row->get('value'));
+            }
+        }
+        return null;
+    }
+    /**
+     * Builds the exit type selectors for us.
+     *
+     * @param string $name      What to call the form selector (name=)
+     * @param string $selected  Which is the selected item.
+     * @param bool   $nullField Is there going to be a null starter.
+     * @param string $id        ID name to give.
+     *
+     * @return string
+     */
+    public static function buildExitSelector(
+        $name = '',
+        $selected = '',
+        $nullField = false,
+        $id = ''
+    ) {
+        $types = [
+            'sanboot',
+            'grub',
+            'grub_first_hdd',
+            'grub_first_cdrom',
+            'grub_first_found_windows',
+            'refind_efi',
+            'exit',
+        ];
+        if ($nullField) {
+            array_unshift(
+                $types,
+                sprintf(
+                    ' - %s -',
+                    _('Please Select an option')
+                )
+            );
+        }
+        $options = sprintf(
+            '<select name="%s" autocomplete="off" class="form-control fog-select2"%s>',
+            $name,
+            (
+                $id ? ' id="'
+                . $id
+                . '"' :
+                ''
+            )
+        );
+        foreach ($types as $i => &$viewop) {
+            $show = strtoupper($viewop);
+            $value = $viewop;
+            if ($nullField
+                && $i == 0
+            ) {
+                $show = $viewop;
+                $value = '';
+            }
+            $options .= sprintf(
+                '<option value="%s"%s>%s</option>',
+                \Initiator::e($value),
+                (
+                    strtolower($selected) == $value ?
+                    ' selected' :
+                    ''
+                ),
+                \Initiator::e($show)
+            );
+            unset($viewop);
+        }
+        unset($viewop);
+        return $options.'</select>';
+    }
+}

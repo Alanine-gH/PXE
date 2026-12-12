@@ -1,0 +1,770 @@
+<?php
+/**
+ * Task handler class.
+ *
+ * PHP version 7.4+
+ *
+ * @category Task
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\Items;
+
+use FOG\Boot\UbootTftpSync;
+use FOG\Managers\SnapinTaskManager;
+use FOG\Router\Route;
+
+/**
+ * Task handler class.
+ *
+ * @category Task
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+class Task extends TaskType
+{
+    /**
+     * The task table name.
+     *
+     * @var string
+     */
+    protected $databaseTable = 'tasks';
+    /**
+     * The task fields and common names.
+     *
+     * @var array
+     */
+    protected $databaseFields = [
+        'id' => 'taskID',
+        'name' => 'taskName',
+        'checkInTime' => 'taskCheckIn',
+        'hostID' => 'taskHostID',
+        'stateID' => 'taskStateID',
+        'createdTime' => 'taskCreateTime',
+        'createdBy' => 'taskCreateBy',
+        'isForced' => 'taskForce',
+        'scheduledStartTime' => 'taskScheduledStartTime',
+        'typeID' => 'taskTypeID',
+        'pct' => 'taskPCT',
+        'bpm' => 'taskBPM',
+        'timeElapsed' => 'taskTimeElapsed',
+        'timeRemaining' => 'taskTimeRemaining',
+        'dataCopied' => 'taskDataCopied',
+        'percent' => 'taskPercentText',
+        'dataTotal' => 'taskDataTotal',
+        'storagegroupID' => 'taskNFSGroupID',
+        'storagenodeID' => 'taskNFSMemberID',
+        'NFSFailures' => 'taskNFSFailures',
+        'NFSLastMemberID' => 'taskLastMemberID',
+        'shutdown' => 'taskShutdown',
+        'passreset' => 'taskPassreset',
+        'isDebug' => 'taskIsDebug',
+        'imageID' => 'taskImageID',
+        'wol' => 'taskWOL',
+        'bypassbitlocker' => 'taskBypassBitlocker',
+        'diskselect' => 'taskDiskSelect',
+        'stateChangedTime' => 'taskStateChangedTime',
+        // The MAC a hostless task was issued for (forum 18086).
+        'mac' => 'taskMAC',
+        // sha256 of the single-use boot token. Server-owned: only
+        // BootToken sets it, and it never leaves the server.
+        'tokenHash' => 'taskTokenHash',
+        // sha256 of the per-task read token for service/content.php (ADR
+        // 0046). Server-owned: only service/hostinfo.php sets it. It is not
+        // tokenHash, because a non-empty tokenHash marks a hostless task.
+        'readTokenHash' => 'taskReadTokenHash',
+        // sha256 of the per-task report token that the six FOS report
+        // endpoints require (#2549). Server-owned: only service/hostinfo.php
+        // sets it, through ReportToken::forTask().
+        'reportTokenHash' => 'taskReportTokenHash',
+        // The multicast session the task was created for (#2259). Written
+        // wherever a multicastSessionsAssoc row is, and never cleared on
+        // cancel or complete: the assoc row is deleted then, and this is
+        // what lets the session page list the host and retry it. NULL for a
+        // task in no session.
+        'multicastSessionID' => 'taskMulticastSessionID',
+        // The link speed in Mb/s that FOS reported (#2391), the optional
+        // eighth field of service/progress.php. NULL when FOS sent none.
+        'linkMbps' => 'taskLinkMbps',
+        // '1' on a unicast deploy that installs the approved firmware
+        // updates first (#2457, phase 4). '0' on every other task.
+        'firmwareFirst' => 'taskFirmwareFirst',
+        // The first IP that booted the task, when it booted, and whether
+        // the FOS secrets were sent for that boot (#2607). Server-owned:
+        // only FOG\Net\TaskBootArm and FosSecretsEndpoint write them, by
+        // raw atomic SQL.
+        'bootIP' => 'taskBootIP',
+        'bootTime' => 'taskBootTime',
+        'secretsServed' => 'taskSecretsServed'
+    ];
+    /**
+     * Fields save() writes on a new task only (#2551).
+     *
+     * ContentToken::forTask() replaces readTokenHash with its own UPDATE,
+     * and ReportToken::forTask() replaces reportTokenHash the same way
+     * (#2549). A task loaded before that, such as the one
+     * service/progress.php saves, must not write the old hash back.
+     * The same holds for bootIP, bootTime and secretsServed (#2607): a stale
+     * save() must not reset secretsServed to 0 and so release the secrets
+     * a second time.
+     *
+     * @var array
+     */
+    protected $databaseFieldsInsertOnly = [
+        'readTokenHash',
+        'reportTokenHash',
+        'bootIP',
+        'bootTime',
+        'secretsServed'
+    ];
+    /**
+     * Bytes in one of each unit partclone writes after its rate (#2286).
+     *
+     * FOG's partclone patch writes the rate as "%6.2f%s": a number, then
+     * the unit partclone picked, for example " 13.11GB". FOS runs
+     * partclone without -B, so the unit is KB, MB or GB (powers of 1000).
+     * The binary units are here for a partclone run with -B.
+     *
+     * @var array
+     */
+    private const RATE_UNITS = [
+        'byte' => 1,
+        'KB' => 1000,
+        'MB' => 1000000,
+        'GB' => 1000000000,
+        'KiB' => 1024,
+        'MiB' => 1048576,
+        'GiB' => 1073741824
+    ];
+    /**
+     * The rate FOS posts, as the text to store in bpm (#2286).
+     *
+     * The rate is shown in HTML, so only a number and a known unit are
+     * kept: " 13.11GB" becomes "13.11 GB". A bare number stays a bare
+     * number. Anything else is dropped. The cast that did this job before
+     * kept the number and dropped the unit, so every page showed "/min".
+     *
+     * @param string $raw The first field of the status line.
+     *
+     * @return string
+     */
+    public static function normalizeRate(string $raw): string
+    {
+        $m = self::_parseRate($raw);
+        if (null === $m) {
+            return '';
+        }
+        $number = sprintf('%.2f', (float)$m[1]);
+        return isset($m[2]) ? $number . ' ' . $m[2] : $number;
+    }
+    /**
+     * A rate split into its number and, when present, its unit.
+     *
+     * The units come from RATE_UNITS, so the two cannot drift. The digit
+     * run is bounded, so the stored text fits taskBPM (varchar 250).
+     *
+     * @param string $rate A rate such as " 13.11GB" or "13.11 GB".
+     *
+     * @return ?array [1] the number, [2] the unit if there is one; null if
+     *                the text is not a rate.
+     */
+    private static function _parseRate(string $rate): ?array
+    {
+        $units = implode('|', array_keys(self::RATE_UNITS));
+        $pattern = '/^\s*(\d{1,12}(?:\.\d{1,6})?)\s*(' . $units . ')?\s*$/';
+        return preg_match($pattern, $rate, $m) ? $m : null;
+    }
+    /**
+     * A stored rate in bytes per minute, or null with no known unit.
+     *
+     * @param string $rate A bpm value as normalizeRate() writes it.
+     *
+     * @return ?float
+     */
+    public static function rateBytes(string $rate): ?float
+    {
+        $m = self::_parseRate($rate);
+        if (null === $m || !isset($m[2])) {
+            return null;
+        }
+        return (float)$m[1] * self::RATE_UNITS[$m[2]];
+    }
+    /**
+     * Bytes per minute as a rate, in the unit partclone itself picks.
+     *
+     * @param float $bytes Bytes per minute.
+     *
+     * @return string For example "13.11 GB".
+     */
+    public static function formatRate(float $bytes): string
+    {
+        foreach (['GB', 'MB', 'KB'] as $unit) {
+            if ($bytes >= self::RATE_UNITS[$unit]) {
+                return sprintf('%.2f %s', $bytes / self::RATE_UNITS[$unit], $unit);
+            }
+        }
+        return sprintf('%.2f byte', $bytes);
+    }
+    /**
+     * The required fields.
+     *
+     * @var array
+     */
+    protected $databaseFieldsRequired = [
+        'id',
+        'typeID',
+        // hostID is not listed: a hostless task has none (taskHostID NULL).
+        // isValid() and save() require a host OR a boot token instead.
+        // A task must name a taskStates row. It was not on this list, so
+        // save() filled an empty stateID with 0 -- not a state, so the task
+        // was invisible in Active Tasks and could never run. One path did
+        // exactly that (the SINGLE_SNAPIN to ALL_SNAPINS conversion in
+        // Host::createTasking). Schema step 389 constrains taskStateID
+        // RESTRICT, which turns the silent dud into a 1452 at save time;
+        // this makes it a clear "Required database field" instead.
+        'stateID'
+    ];
+    /**
+     * Additional fields.
+     *
+     * @var array
+     */
+    protected $additionalFields = [
+        'image',
+        'host',
+        'type',
+        'state',
+        'storagenode',
+        'storagegroup'
+    ];
+    /**
+     * Database -> Class field relationships
+     *
+     * @var array
+     */
+    protected $databaseFieldClassRelationships = [
+        'Image' => [
+            'id',
+            'imageID',
+            'image'
+        ],
+        'Host' => [
+            'id',
+            'hostID',
+            'host'
+        ],
+        'TaskType' => [
+            'id',
+            'typeID',
+            'type'
+        ],
+        'TaskState' => [
+            'id',
+            'stateID',
+            'state'
+        ],
+        'StorageNode' => [
+            'id',
+            'storagenodeID',
+            'storagenode'
+        ],
+        'StorageGroup' => [
+            'id',
+            'storagegroupID',
+            'storagegroup'
+        ]
+    ];
+    /**
+     * Return the checkin timeout or 180 if its less than 180.
+     *
+     * @return int
+     */
+    private static function fogCheckinTimeout()
+    {
+        $raw = (int) self::getSetting('FOG_CHECKIN_TIMEOUT') ?: 600;
+        return max($raw, 180); // enforce minimum of 180 seconds
+    }
+    /**
+     * Returns cutoff timing
+     *
+     * @return \DateTime|false
+     */
+    private static function cutoff()
+    {
+        return (clone self::niceDate())
+            ->modify('-' . self::fogCheckinTimeout() . ' seconds');
+    }
+    /**
+     * Returns if the checkin time is expired.
+     *
+     * @param string $checkInTime The checkin time.
+     * @return bool
+     */
+    private static function isExpired(string $checkInTime)
+    {
+        if (!$checkInTime) {
+            return true;
+        }
+        $ci = self::niceDate($checkInTime);
+        if (!self::validDate($ci)) {
+            return true;
+        }
+        return ($ci < self::cutoff());
+    }
+    /**
+     * Returns if we are almost expired and should update.
+     *
+     * @param string $checkInTime  The checkin time.
+     * @param int    $graceSeconds The grace period in seconds.
+     *
+     * @return bool
+     */
+    private static function isAlmostExpired(string $checkInTime, int $graceSeconds = 30)
+    {
+        if (!$checkInTime) {
+            return true;
+        }
+        $ci = self::niceDate($checkInTime);
+        if (!self::validDate($ci)) {
+            return true;
+        }
+        $almostCutoff = (clone(self::cutoff()))->modify("+{$graceSeconds} seconds"); // timeout - grace
+        return $ci < $almostCutoff; // i.e., within grace window
+    }
+    /**
+     * Expires a timed out task if checkin expired
+     * clears scheduledStartTime and sets status to queued
+     * updates checkin time with when it expired.
+     *
+     * @throws Exception
+     * @return bool
+     */
+    public function expireTaskCheckin()
+    {
+        if (
+            !self::isExpired($this->get('checkInTime') ?? '')
+            || $this->get('stateID') == self::getQueuedState()
+        ) {
+            return false;
+        }
+        $curtime = self::niceDate();
+        $this->set('stateID', self::getQueuedState())
+             ->set('checkInTime', $curtime->format('Y-m-d H:i:s'))
+             // GH-1245: requeuing clears the scheduled start; NULL says so.
+             ->set('scheduledStartTime', null);
+        if (!$this->save()) {
+            throw new \Exception(_('Failed to update task'));
+        }
+        return true;
+    }
+    /**
+     * Returns the in front of number.
+     *
+     * @return int
+     */
+    public function getInFrontOfHostCount()
+    {
+        // One loop for the count and the list, so the two cannot drift.
+        return count($this->getInFrontOfHostTasks());
+    }
+    /**
+     * The tasks in line in front of this one on its node (#2506).
+     *
+     * The checked-in tasks of every type in FOG_USED_TASKS, captures
+     * included, on this task's group and node, whose scheduled start is
+     * before this one's (task id breaks a tie). A task whose check-in has
+     * expired is requeued to the back and left out.
+     *
+     * @return array<int, array{hostID: int, deploy: bool}> One entry per
+     *               task: hostID (0 when the task has no host) and deploy
+     *               (true for a unicast deploy type; a capture and
+     *               MULTICAST are false).
+     */
+    public function getInFrontOfHostTasks(): array
+    {
+        $inFront = [];
+        // The unicast deploy types, as StorageNode::runningDeployHostIDs().
+        $deployTypes = array_diff(
+            (array)$this->isDeploy(true),
+            [TaskType::MULTICAST]
+        );
+        $myTaskID = (int) $this->get('id');
+        $myStStart = self::niceDate($this->get('scheduledStartTime'));
+        // My scheduled start validity, if not valid, set to now
+        if (!self::validDate($myStStart)) {
+            $myStStart = self::niceDate();
+        }
+
+        $used = explode(',', self::getSetting('FOG_USED_TASKS'));
+        $find = [
+            'stateID' => self::getCheckedInState(),
+            'typeID' => $used,
+            'storagegroupID' => $this->get('storagegroupID'),
+            'storagenodeID' => $this->get('storagenodeID')
+        ];
+        // Short name: Route::listem() validates this against
+        // Route::$validClasses, a list of bare lowercase names.
+        $Tasks = Route::getList(self::shortName(__CLASS__), $find);
+
+        foreach ($Tasks as $Task) {
+            $tid = (int) $Task->id;
+            if ($tid === $myTaskID) {
+                continue;
+            }
+
+            // Liveness: if expired, it's getting re-queued to the back. Don't count
+            if (self::isExpired($Task->checkInTime ?? '')) {
+                (new Task($tid))->expireTaskCheckin();
+                continue;
+            }
+
+            $stStart = self::niceDate($Task->scheduledStartTime ?? '');
+            // Scheduled start validity, if not valid, don't count
+            if (!self::validDate($stStart)) {
+                continue;
+            }
+
+            if ($stStart < $myStStart // Their scheduled start is before mine, they are ahead of me
+                || ($stStart == $myStStart && $tid < $myTaskID) // Break ties with taskID if scheduled start times are the same
+            ) {
+                $inFront[] = [
+                    'hostID' => (int)($Task->hostID ?? 0),
+                    'deploy' => in_array(
+                        (int)($Task->typeID ?? 0),
+                        $deployTypes,
+                        true
+                    )
+                ];
+            }
+        }
+
+        return $inFront;
+    }
+    /**
+     * Removes this task from its multicast session(s).
+     *
+     * Lowers the session's expected count, and ends a session that this
+     * leaves empty. Used by cancel(), and by TaskError for a host that failed
+     * (#2354). A task that is not a multicast task is left alone.
+     *
+     * @return void
+     */
+    public function leaveMulticastSession()
+    {
+        if ($this->isMulticast()) {
+            // Remove this host from its session, not the session itself.
+            // This used to cancel the whole session, so canceling one host
+            // that never booted forced every other host to start over
+            // (fos#48, forums topic 16528). The session ends here only when
+            // it is empty: this was its last host, and it expects no machine
+            // to join by name. A machine that is still expected by name has
+            // no task yet, so "no task left" alone would drop it. The
+            // same rule TaskManager::cancel() applies to a bulk cancel.
+            // Issues #1903, #1922.
+            $find = ['taskID' => $this->get('id')];
+            $msIDs = Route::getIds(
+                'multicastsessionassociation',
+                $find,
+                'msID'
+            );
+            Route::deletemass('multicastsessionassociation', $find);
+            foreach ((array)$msIDs as $msID) {
+                $Session = new MulticastSession($msID);
+                if (!$Session->isValid()) {
+                    continue;
+                }
+                if ($Session->removeExpectedClients(1) < 1
+                    && count($Session->getAssociatedTaskIDs()) < 1
+                ) {
+                    $Session->cancel();
+                }
+            }
+        }
+    }
+    /**
+     * Cancels the task.
+     *
+     * @return object
+     */
+    public function cancel()
+    {
+        $SnapinJob = $this
+            ->getHost()
+            ->get('snapinjob');
+        if ($SnapinJob instanceof SnapinJob
+            && $SnapinJob->isValid()
+        ) {
+            (new SnapinTaskManager())->update(
+                ['jobID' => $SnapinJob->get('id')],
+                '',
+                [
+                    'complete' => self::niceDate()->format('Y-m-d H:i:s'),
+                    'stateID' => self::getCancelledState()
+                ]
+            );
+            $SnapinJob->set(
+                'stateID',
+                self::getCancelledState()
+            )->save();
+        }
+        $this->leaveMulticastSession();
+        // Recorded only if the save actually happened, so the log cannot
+        // claim a transition the database never took. Before this, canceling
+        // wrote nothing to taskLog at all: the row for the In-Progress
+        // transition stayed the last word on the task, and Task Management's
+        // log pane showed a canceled task as still running.
+        if ($this->set('stateID', self::getCancelledState())->save()) {
+            TaskLog::recordState($this);
+            // No existing event fires on cancel (unlike completion, which
+            // goes through HOST_TASKING_COMPLETE), so this is a direct call
+            // rather than a listener -- same reasoning as the materialize()
+            // call at task creation.
+            UbootTftpSync::remove($this->getHost());
+        }
+
+        return $this;
+    }
+    /**
+     * The firmwareFirst flag as 0 or 1, or null for a value that is neither.
+     *
+     * Strict: only 0, 1, '0', '1', true and false are a flag. A value such
+     * as "01", " 1", "+1" or "1.0" is not, because MySQL would store it as 1
+     * after a string gate saw something else. NULL and '' read as 0, which
+     * is what a row loaded without the column holds.
+     *
+     * @param mixed $value the value
+     *
+     * @return int|null
+     */
+    public static function normalizeFirmwareFirst($value)
+    {
+        if (null === $value || '' === $value || false === $value
+            || 0 === $value || '0' === $value
+        ) {
+            return 0;
+        }
+        if (true === $value || 1 === $value || '1' === $value) {
+            return 1;
+        }
+        return null;
+    }
+    /**
+     * Custom Set method.
+     *
+     * @param string $key   The key to set.
+     * @param mixed  $value The value to set.
+     *
+     * @return object
+     */
+    public function set($key, $value)
+    {
+        // No writer stores anything but 0 or 1 in firmwareFirst (#2457).
+        if ($this->key($key) == 'firmwareFirst') {
+            $flag = self::normalizeFirmwareFirst($value);
+            if (null === $flag) {
+                throw new \InvalidArgumentException(
+                    _('firmwareFirst must be 0 or 1')
+                );
+            }
+            $value = $flag;
+        }
+        if (($this->key($key) == 'checkInTime' || $this->key($key) == 'scheduledStartTime')
+            && is_numeric($value)
+            && strlen($value) == 10
+        ) {
+            $value = self::niceDate($value)->format('Y-m-d H:i:s');
+        }
+        if ($this->key($key) == 'stateID'
+            && $this->get('stateID') != $value
+        ) {
+            parent::set(
+                'stateChangedTime',
+                self::niceDate()->format('Y-m-d H:i:s')
+            );
+        }
+
+        return parent::set($key, $value);
+    }
+    /**
+     * Updates the task checkin time, state, and scheduled start time as needed
+     *
+     * @return void
+     * @throws Exception
+     */
+    public function taskCheckIn()
+    {
+        $curState = $this->get('stateID');
+
+        // Timings
+        $checkInTime = $this->get('checkInTime');
+        $curTime = self::niceDate();
+
+        $almost = $this->isAlmostExpired($checkInTime); // expiring in 30 seconds or less
+        $expire = $this->isExpired($checkInTime); // checkin time expired
+
+        $store_update = false;
+        $checkInState = self::getCheckedInState();
+
+        if ($curState != $checkInState || $expire) {
+            $this
+                ->set('stateID', $checkInState)
+                ->set('checkInTime', $curTime->format('Y-m-d H:i:s'))
+                ->set('scheduledStartTime', $curTime->format('Y-m-d H:i:s'));
+            $store_update = true;
+        } elseif ($almost && in_array($curState, self::getQueuedStates())) {
+            $this
+                ->set('checkInTime', $curTime->format('Y-m-d H:i:s'));
+            $store_update = true;
+        }
+        if ($store_update && !$this->save()) {
+            throw new \Exception(_('Failed to update task'));
+        }
+    }
+    /**
+     * Returns true when the task has no host row (taskHostID NULL).
+     *
+     * @return bool
+     */
+    public function isHostless()
+    {
+        return (int) $this->get('hostID') < 1;
+    }
+    /**
+     * Returns true when the task names a host or carries a boot token.
+     *
+     * A task with neither cannot be found by anything. A REST caller cannot
+     * make a hostless task, because the token hash is server-owned.
+     *
+     * @return bool
+     */
+    private function _hasHostOrToken()
+    {
+        return !$this->isHostless()
+            || trim((string) $this->get('tokenHash')) !== '';
+    }
+    /**
+     * Tests if the task is valid: the generic checks plus a host or token.
+     *
+     * @return bool
+     */
+    public function isValid()
+    {
+        return parent::isValid() && $this->_hasHostOrToken();
+    }
+    /**
+     * Stores the task, refusing one with neither a host nor a boot token.
+     *
+     * @return bool|object
+     */
+    public function save()
+    {
+        if (!$this->_hasHostOrToken()) {
+            self::debug(
+                sprintf(
+                    '%s: %s: %s: hostID',
+                    _('Failed'),
+                    _('Error'),
+                    _('Required database field is empty')
+                )
+            );
+            return false;
+        }
+        return parent::save();
+    }
+    /**
+     * Returns the host object.
+     *
+     * @return object
+     */
+    public function getHost()
+    {
+        return $this->get('host');
+    }
+    /**
+     * Returns the storage group object.
+     *
+     * @return object
+     */
+    public function getStorageGroup()
+    {
+        return new StorageGroup($this->get('storagenode')->get('storagegroupID'));
+    }
+    /**
+     * Returns the storage node object.
+     *
+     * @return object
+     */
+    public function getStorageNode()
+    {
+        return $this->get('storagenode');
+    }
+    /**
+     * Returns the image object.
+     *
+     * @return object
+     */
+    public function getImage()
+    {
+        return $this->get('image');
+    }
+    /**
+     * Returns the task type object.
+     *
+     * @return object
+     */
+    public function getTaskType()
+    {
+        return $this->get('type');
+    }
+    /**
+     * Returns the the type text
+     *
+     * @return string
+     */
+    public function getTaskTypeText()
+    {
+        return $this->getTaskType()->get('name');
+    }
+    /**
+     * Returns the task state object.
+     *
+     * @return object
+     */
+    public function getTaskState()
+    {
+        return $this->get('state');
+    }
+    /**
+     * Returns the state text.
+     *
+     * @return string
+     */
+    public function getTaskStateText()
+    {
+        return $this->getTaskState()->get('name');
+    }
+    /**
+     * Returns if the task is forced or not.
+     *
+     * @return bool
+     */
+    public function isForced()
+    {
+        return (bool) ($this->get('isForced') > 0);
+    }
+    /**
+     * Returns if the task is a debug or not.
+     *
+     * @return bool
+     */
+    public function isDebug()
+    {
+        return (bool) (parent::isDebug()
+            || $this->get('isDebug'));
+    }
+}

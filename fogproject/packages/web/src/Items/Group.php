@@ -1,0 +1,2427 @@
+<?php
+/**
+ * Main class for group objects.
+ *
+ * PHP version 7.4+
+ *
+ * @category Group
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\Items;
+
+use FOG\Agent\WakeRelay;
+use FOG\Assign\Resolver;
+use FOG\Auth\Authorization;
+use FOG\Base\FOGController;
+use FOG\Boot\SecureBootState;
+use FOG\Boot\UbootTftpSync;
+use FOG\Exception\MulticastSpeedSplitSuggested;
+use FOG\Exception\MulticastSplitRequired;
+use FOG\Managers\GroupModuleAssociationManager;
+use FOG\Managers\GroupPrinterAssociationManager;
+use FOG\Managers\GroupSnapinAssociationManager;
+use FOG\Managers\GroupSoftwareAssociationManager;
+use FOG\Managers\HostAutoLogoutManager;
+use FOG\Managers\HostManager;
+use FOG\Managers\SnapinJobManager;
+use FOG\Managers\SnapinTaskManager;
+use FOG\Managers\TaskManager;
+use FOG\Router\Route;
+use FOG\Util\DeployPolicy;
+
+/**
+ * Main class for group objects.
+ *
+ * @category Group
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+class Group extends FOGController
+{
+    /**
+     * The database table.
+     *
+     * @var string
+     */
+    protected $databaseTable = 'groups';
+    /**
+     * Common to db field associations.
+     *
+     * @var array
+     */
+    protected $databaseFields = [
+        'id' => 'groupID',
+        'name' => 'groupName',
+        'description' => 'groupDesc',
+        // ADR 0038. FOG\Assign\Resolver orders the groups a host belongs to
+        // by this column before falling back to name, so it decides which
+        // group wins when two grant conflicting defaults. It shipped with the
+        // resolver but with nothing able to write it, which left every group
+        // on the default of 0 and made the fallback the only behavior.
+        'order' => 'groupOrder',
+        // How many hosts the admin expects in the group (#2253). The
+        // Overview tab compares the member count against it. 0 is not set.
+        'expectedHosts' => 'groupExpectedHosts',
+        'createdBy' => 'groupCreateBy',
+        'createdTime' => 'groupDateTime',
+        'building' => 'groupBuilding',
+        'kernel' => 'groupKernel',
+        'kernelArgs' => 'groupKernelArgs',
+        'kernelDevice' => 'groupPrimaryDisk',
+        'init' => 'groupInit',
+        // 1: a multicast deploy of the group puts its slow hosts in their own
+        // session without asking (#2466). Last, so the CSV import and export
+        // order and the column indexes of the fields above do not move.
+        'autoSpeedSplit' => 'groupAutoSpeedSplit'
+    ];
+    /**
+     * Required fields.
+     *
+     * @var array
+     */
+    protected $databaseFieldsRequired = [
+        'name',
+    ];
+    /**
+     * Additional fields.
+     *
+     * @var array
+     */
+    protected $additionalFields = [
+        'hosts'
+    ];
+    protected $sqlQueryStr = "SELECT `%s`,COUNT(`gmHostID`) AS `gmMembers`
+        FROM `%s`
+        LEFT OUTER JOIN `groupMembers`
+        ON `groups`.`groupID` = `groupMembers`.`gmGroupID`
+        %s
+        GROUP BY (`groups`.`groupID`)
+        %s
+        %s";
+    protected $sqlFilterStr = "SELECT COUNT(`%s`)
+        FROM `%s`
+        %s";
+    protected $sqlTotalStr = "SELECT COUNT(`%s`)
+        FROM `%s`";
+    /**
+     * Destroy the group object and all associations.
+     *
+     * @param string $field the field to scan for
+     *
+     * @return bool
+     */
+    public function destroy($field = 'id')
+    {
+        // Funnel cleanup through the single cascade authority (the group case in
+        // Route::deletemass removes groupassociation rows and fires
+        // DELETEMASS_API for plugins). deletemass also deletes the group row; the
+        // trailing parent::destroy() is a harmless no-op preserving the history.
+        Route::deletemass('group', ['id' => $this->get('id')]);
+        return parent::destroy($field);
+    }
+    /**
+     * Saves the group elements.
+     *
+     * @return bool|object false when the row itself could not be written
+     */
+    public function save()
+    {
+        // Propagate a failed write rather than reporting success; the
+        // association work below has no row to attach to either. See
+        // tests/save-propagates-failure.test.php.
+        if (!parent::save()) {
+            return false;
+        }
+        return $this
+            ->assocSetter('Group', 'host')
+            ->load();
+    }
+    /**
+     * The member hosts a group action may act on: the members the acting
+     * user can reach (#2384).
+     *
+     * Membership is unchanged. get('hosts') is NOT scoped, because save()
+     * syncs it to groupMembers and a scoped list would delete the hidden
+     * memberships. Every action that tasks, writes to, or deletes member
+     * hosts reads this list instead.
+     *
+     * Authorization::scopedObjectIDs('host') returns null when no boundary
+     * applies (a '*' holder, no sites, a catch-all site, or the scheduler
+     * and other service contexts, which have no user): every member is
+     * returned. An array narrows the members to the ids in it, and an empty
+     * array means the user reaches no member, so the result is [] and the
+     * action must do nothing. Callers must test for an empty result, because
+     * an empty id filter means "no filter" in several manager calls.
+     *
+     * @return int[]
+     */
+    public function targetHostIDs()
+    {
+        $members = $this->_uniqueMemberIDs();
+        $scope = Authorization::scopedObjectIDs('host');
+        if (null === $scope) {
+            return $members;
+        }
+        return array_values(
+            array_intersect($members, array_map('intval', (array)$scope))
+        );
+    }
+    /**
+     * Whether the group holds a member the acting user cannot reach (#2384).
+     *
+     * A scheduled group task and a group grant (power schedule, printer,
+     * snapin, software, module) run or apply later, with no user, on every
+     * member. A site-bounded user must not create one on a group that holds
+     * a member outside their sites, so the write is refused.
+     *
+     * Only a real boundary refuses: when
+     * Authorization::scopedObjectIDs('host') is null (a '*' holder, no
+     * sites, a catch-all site, the scheduler and other service contexts) no
+     * member is outside the scope. A group with no members has none outside.
+     *
+     * @return bool
+     */
+    public function hasMembersOutsideScope()
+    {
+        $scope = Authorization::scopedObjectIDs('host');
+        if (null === $scope) {
+            return false;
+        }
+        // A set difference, not a count compare: a member listed twice
+        // would let a count compare hide one that is outside.
+        return count(
+            array_diff(
+                $this->_uniqueMemberIDs(),
+                array_map('intval', (array)$scope)
+            )
+        ) > 0;
+    }
+    /**
+     * The group's member host ids, as unique positive ints.
+     *
+     * addHost() appends without a dedupe, so get('hosts') can list a member
+     * twice. Both targetHostIDs() and hasMembersOutsideScope() read this one
+     * list, so a member is never tasked twice and a repeat can never hide a
+     * member outside the scope (#2384).
+     *
+     * @return int[]
+     */
+    private function _uniqueMemberIDs()
+    {
+        return array_values(
+            array_unique(
+                array_filter(
+                    array_map('intval', (array)$this->get('hosts'))
+                )
+            )
+        );
+    }
+    /**
+     * Refuses the write when the group holds a member outside the scope.
+     *
+     * The code is 403, which Route::_sendCaught() sends as the HTTP status.
+     * The pages show the message in their normal error JSON.
+     *
+     * @param string $message why the write is refused
+     *
+     * @throws \Exception code 403 when hasMembersOutsideScope()
+     *
+     * @return void
+     */
+    public function assertNoMembersOutsideScope($message)
+    {
+        if ($this->hasMembersOutsideScope()) {
+            throw new \Exception(
+                $message,
+                \FOG\Router\HTTPResponseCodes::HTTP_FORBIDDEN
+            );
+        }
+    }
+    /**
+     * Refuses a group grant when the group holds a member outside the scope.
+     *
+     * The one message for a printer, snapin, software or module grant, so
+     * the REST arms that act on the group before the grant call (see
+     * Route::_assertGroupGrantInScope()) say the same thing.
+     *
+     * @throws \Exception code 403 when hasMembersOutsideScope()
+     *
+     * @return void
+     */
+    public function assertGrantInScope()
+    {
+        $this->assertNoMembersOutsideScope(
+            _(
+                'This group has hosts outside your sites. A printer, snapin, '
+                . 'software or module added to a group reaches every member, '
+                . 'so you cannot add one to this group. Ask an administrator.'
+            )
+        );
+    }
+    /**
+     * Refuses a scheduled group task when the group holds a member outside
+     * the scope.
+     *
+     * The one message for the page (deployPost) and the REST routes, so
+     * both say the same thing.
+     *
+     * @throws \Exception code 403 when hasMembersOutsideScope()
+     *
+     * @return void
+     */
+    public function assertScheduleInScope()
+    {
+        $this->assertNoMembersOutsideScope(
+            _(
+                'This group has hosts outside your sites. A scheduled task '
+                . 'runs on every member, so you cannot schedule one for this '
+                . 'group. Run the task now, or ask an administrator.'
+            )
+        );
+    }
+    /**
+     * Refuses a grant only when it adds reach: an id the group does not hold.
+     *
+     * Re-sending a grant the group already holds (the printer tab's "set
+     * default" does) reaches nothing new, so it passes. The ids are the
+     * ones the add method would insert; the insert upserts on the group and
+     * item, so an id already granted is a no-op write.
+     *
+     * @param string $class the association class, e.g. 'groupprinterassociation'
+     * @param string $field the item column, e.g. 'printerID'
+     * @param array  $ids   the ids being granted
+     *
+     * @throws \Exception code 403 when an id is new and a member is outside
+     *
+     * @return void
+     */
+    public function assertNewGrantInScope($class, $field, $ids)
+    {
+        $ids = self::positiveIntIds($ids);
+        if (count($ids) < 1) {
+            return;
+        }
+        // Nothing to compare when the group reaches no outside member.
+        if (!$this->hasMembersOutsideScope()) {
+            return;
+        }
+        $held = array_map(
+            'intval',
+            (array)Route::getIds(
+                $class,
+                ['groupID' => (int)$this->get('id')],
+                $field,
+                'AND',
+                'id'
+            )
+        );
+        if (count(array_diff($ids, $held)) > 0) {
+            $this->assertGrantInScope();
+        }
+    }
+    /**
+     * Returns the host count.
+     *
+     * @return int
+     */
+    public function getHostCount()
+    {
+        return Route::getCount(
+            'host',
+            ['id' => $this->get('hosts')]
+        );
+    }
+    /**
+     * Grants printers to this group.
+     *
+     * ADR 0038: the row lands on the GROUP (groupPrinterAssoc), not on each
+     * member host. A host added to the group afterward gains the printer,
+     * and a host removed loses it, because Assign\Resolver unions the grant
+     * with the host's own printerAssoc rows at read time. Before this the
+     * method wrote one printerAssoc row per host that existed at the moment
+     * the button was pressed, and nothing recorded that it had happened.
+     *
+     * @param array $addArray the printers to grant
+     *
+     * @return object
+     */
+    public function addPrinter($addArray)
+    {
+        // Drop any stale/blank ids (e.g. a 0 from an empty submission) so a
+        // grant can't seed a phantom gpaPrinterID=0 row. insertBatch builds
+        // its statement directly and nothing else is filtering it.
+        $addArray = self::positiveIntIds($addArray);
+        $groupID = (int)$this->get('id');
+        if ($groupID < 1 || count($addArray) < 1) {
+            return $this;
+        }
+        // Before the write: a grant reaches every member (#2384).
+        $this->assertNewGrantInScope(
+            'groupprinterassociation',
+            'printerID',
+            $addArray
+        );
+        $insert_values = [];
+        foreach ($addArray as $printerID) {
+            $insert_values[] = [$groupID, $printerID];
+        }
+        // isDefault is deliberately NOT in the field list. insertBatch
+        // upserts on the (gpaGroupID, gpaPrinterID) unique key and sets every
+        // column it is given, so naming it would reset a default the admin
+        // had already chosen every time the printer was re-sent.
+        (new GroupPrinterAssociationManager())
+            ->insertBatch(
+                ['groupID', 'printerID'],
+                $insert_values
+            );
+
+        return $this;
+    }
+    /**
+     * Revokes printers from this group.
+     *
+     * @param array $removeArray The array of items to remove.
+     *
+     * @return object
+     */
+    public function removePrinter($removeArray)
+    {
+        Route::deletemass(
+            'groupprinterassociation',
+            [
+                'printerID' => $removeArray,
+                'groupID' => $this->get('id')
+            ]
+        );
+        return $this;
+    }
+    /**
+     * Sets which of the group's granted printers is the default.
+     *
+     * One row at a time rather than a member sweep: the group owns exactly
+     * one row per printer now, so "the default" is a column on the grant.
+     * A host that has set its own default still wins -- the group's answer
+     * is only consulted when the host has none (Assign\Resolver).
+     *
+     * @param int $printerid the printer id to make default, or 0 for none
+     *
+     * @return object
+     */
+    public function updateDefault($printerid)
+    {
+        $groupID = (int)$this->get('id');
+        if ($groupID < 1) {
+            return $this;
+        }
+        $printerid = (int)$printerid;
+        // Clear first, unconditionally: passing 0 is how the page says "no
+        // default", and that has to be expressible.
+        (new GroupPrinterAssociationManager())
+            ->update(
+                ['groupID' => $groupID],
+                '',
+                ['isDefault' => 0]
+            );
+        if ($printerid > 0) {
+            (new GroupPrinterAssociationManager())
+                ->update(
+                    [
+                        'groupID' => $groupID,
+                        'printerID' => $printerid
+                    ],
+                    '',
+                    ['isDefault' => 1]
+                );
+        }
+        return $this;
+    }
+    /**
+     * Grants snapins to this group.
+     *
+     * ADR 0038: one row on the group, not one row per member host. See
+     * addPrinter() for the shape of the change.
+     *
+     * @param array $addArray the items to grant
+     *
+     * @return object
+     */
+    public function addSnapin($addArray)
+    {
+        // Drop any stale/blank ids (e.g. a 0 from an empty submission) so a
+        // grant can't seed a phantom gsaSnapinID=0 row.
+        $addArray = self::positiveIntIds($addArray);
+        $groupID = (int)$this->get('id');
+        if ($groupID < 1 || count($addArray) < 1) {
+            return $this;
+        }
+        // Before the write: a grant reaches every member (#2384).
+        $this->assertNewGrantInScope(
+            'groupsnapinassociation',
+            'snapinID',
+            $addArray
+        );
+        $insert_values = [];
+        foreach ($addArray as $snapinID) {
+            $insert_values[] = [$groupID, $snapinID];
+        }
+        // sequence is deliberately NOT in the field list, for the same
+        // reason isDefault is not in addPrinter's: insertBatch upserts on the
+        // unique key and would overwrite the run order the admin set on the
+        // Snapin Run Order card. New rows therefore land at the column
+        // default of 0, and the sweep below numbers them.
+        (new GroupSnapinAssociationManager())
+            ->insertBatch(
+                ['groupID', 'snapinID'],
+                $insert_values
+            );
+        $this->appendSnapinSequence();
+
+        return $this;
+    }
+    /**
+     * Revokes snapins from this group.
+     *
+     * @param array $removeArray the items to remove
+     *
+     * @return object
+     */
+    public function removeSnapin($removeArray)
+    {
+        Route::deletemass(
+            'groupsnapinassociation',
+            [
+                'snapinID' => $removeArray,
+                'groupID' => $this->get('id')
+            ]
+        );
+        return $this;
+    }
+    /**
+     * Grants software to this group.
+     *
+     * ADR 0038: one row on the group, not one row per member host. See
+     * addPrinter() for the shape of the change.
+     *
+     * @param array $addArray the items to grant
+     *
+     * @return object
+     */
+    public function addSoftware($addArray)
+    {
+        // Drop any stale/blank ids (e.g. a 0 from an empty submission) so a
+        // grant can't seed a phantom gswaSoftwareID=0 row.
+        $addArray = self::positiveIntIds($addArray);
+        $groupID = (int)$this->get('id');
+        if ($groupID < 1 || count($addArray) < 1) {
+            return $this;
+        }
+        // Before the write: a grant reaches every member (#2384).
+        $this->assertNewGrantInScope(
+            'groupsoftwareassociation',
+            'softwareID',
+            $addArray
+        );
+        $insert_values = [];
+        foreach ($addArray as $softwareID) {
+            $insert_values[] = [$groupID, $softwareID];
+        }
+        // sequence is deliberately NOT in the field list, for the same
+        // reason isDefault is not in addPrinter's: insertBatch upserts on the
+        // unique key and would overwrite the run order the admin set on the
+        // Software grid. New rows therefore land at the column
+        // default of 0, and the sweep below numbers them.
+        (new GroupSoftwareAssociationManager())
+            ->insertBatch(
+                ['groupID', 'softwareID'],
+                $insert_values
+            );
+        $this->appendSoftwareSequence();
+
+        return $this;
+    }
+    /**
+     * Revokes software from this group.
+     *
+     * @param array $removeArray the items to remove
+     *
+     * @return object
+     */
+    public function removeSoftware($removeArray)
+    {
+        Route::deletemass(
+            'groupsoftwareassociation',
+            [
+                'softwareID' => $removeArray,
+                'groupID' => $this->get('id')
+            ]
+        );
+        return $this;
+    }
+    /**
+     * Numbers any of this group's snapin grants that have no sequence yet.
+     *
+     * The host-side twin is Host::appendSnapinSequence() and this is the same
+     * mechanism for the same reason: a row inserted without a sequence sits
+     * at the column default of 0, which sorts it ahead of every deliberately
+     * ordered snapin. Numbering after the insert rather than during it is
+     * what lets addSnapin() leave an existing row's order alone.
+     *
+     * @return object
+     */
+    public function appendSnapinSequence()
+    {
+        $groupID = (int)$this->get('id');
+        if ($groupID < 1) {
+            return $this;
+        }
+        $associations = Route::getList(
+            'groupsnapinassociation',
+            ['groupID' => $groupID],
+            'AND',
+            'sequence'
+        );
+        $maxSequence = 0;
+        $unsequenced = [];
+        foreach ($associations as $association) {
+            $sequence = (int)$association->sequence;
+            if ($sequence > 0) {
+                $maxSequence = max($maxSequence, $sequence);
+            } else {
+                $unsequenced[] = $association->snapinID;
+            }
+        }
+        foreach ($unsequenced as $snapinID) {
+            (new GroupSnapinAssociationManager())
+                ->update(
+                    [
+                        'groupID' => $groupID,
+                        'snapinID' => $snapinID
+                    ],
+                    '',
+                    ['sequence' => ++$maxSequence]
+                );
+        }
+        return $this;
+    }
+    /**
+     * Sets the run order of the snapins this group grants.
+     *
+     * The submitted ids are the group's own grants, so this writes
+     * gsaSequence and touches no host. Before ADR 0038 it had to reconstruct
+     * an order per member host -- "shared snapins first, host-specific ones
+     * after" -- because the group owned nothing to order.
+     *
+     * @param array $snapinIDs the ordered snapin ids (first runs first)
+     *
+     * @return object
+     */
+    public function setSnapinOrder($snapinIDs)
+    {
+        $groupID = (int)$this->get('id');
+        if ($groupID < 1) {
+            return $this;
+        }
+        $sequence = 0;
+        foreach ((array)$snapinIDs as $snapinID) {
+            $snapinID = (int)$snapinID;
+            if ($snapinID < 1) {
+                continue;
+            }
+            ++$sequence;
+            (new GroupSnapinAssociationManager())
+                ->update(
+                    [
+                        'groupID' => $groupID,
+                        'snapinID' => $snapinID
+                    ],
+                    '',
+                    ['sequence' => $sequence]
+                );
+        }
+        return $this;
+    }
+    /**
+     * Numbers any of this group's software grants that have no sequence yet.
+     *
+     * Mirrors appendSnapinSequence() above over groupSoftwareAssoc.
+     *
+     * @return object
+     */
+    public function appendSoftwareSequence()
+    {
+        $groupID = (int)$this->get('id');
+        if ($groupID < 1) {
+            return $this;
+        }
+        $associations = Route::getList(
+            'groupsoftwareassociation',
+            ['groupID' => $groupID],
+            'AND',
+            'sequence'
+        );
+        $maxSequence = 0;
+        $unsequenced = [];
+        foreach ($associations as $association) {
+            $sequence = (int)$association->sequence;
+            if ($sequence > 0) {
+                $maxSequence = max($maxSequence, $sequence);
+            } else {
+                $unsequenced[] = $association->softwareID;
+            }
+        }
+        foreach ($unsequenced as $softwareID) {
+            (new GroupSoftwareAssociationManager())
+                ->update(
+                    [
+                        'groupID' => $groupID,
+                        'softwareID' => $softwareID
+                    ],
+                    '',
+                    ['sequence' => ++$maxSequence]
+                );
+        }
+        return $this;
+    }
+    /**
+     * Sets the run order of the software this group grants.
+     *
+     * Mirrors setSnapinOrder() above.
+     *
+     * @param array $softwareIDs the ordered software ids (first runs first)
+     *
+     * @return object
+     */
+    public function setSoftwareOrder($softwareIDs)
+    {
+        $groupID = (int)$this->get('id');
+        if ($groupID < 1) {
+            return $this;
+        }
+        $sequence = 0;
+        foreach ((array)$softwareIDs as $softwareID) {
+            $softwareID = (int)$softwareID;
+            if ($softwareID < 1) {
+                continue;
+            }
+            ++$sequence;
+            (new GroupSoftwareAssociationManager())
+                ->update(
+                    [
+                        'groupID' => $groupID,
+                        'softwareID' => $softwareID
+                    ],
+                    '',
+                    ['sequence' => $sequence]
+                );
+        }
+        return $this;
+    }
+    /**
+     * Sets the Present/Absent override on the software this group grants.
+     *
+     * '' clears the override (gswaState NULL: use the entry's own state);
+     * 'present' or 'absent' sets it. Anything else is ignored. Only a grant
+     * that already exists is touched.
+     *
+     * @param array $states softwareID => '' | 'present' | 'absent'
+     *
+     * @return object
+     */
+    public function setSoftwareStates($states)
+    {
+        $groupID = (int)$this->get('id');
+        if ($groupID < 1) {
+            return $this;
+        }
+        foreach ((array)$states as $softwareID => $given) {
+            $softwareID = (int)$softwareID;
+            if ($softwareID < 1 || !is_string($given)) {
+                continue;
+            }
+            $state = '' === $given ? null : Software::linkState($given);
+            if (null === $state && '' !== $given) {
+                continue;
+            }
+            (new GroupSoftwareAssociationManager())
+                ->update(
+                    [
+                        'groupID' => $groupID,
+                        'softwareID' => $softwareID
+                    ],
+                    '',
+                    ['state' => $state]
+                );
+        }
+        return $this;
+    }
+    /**
+     * Grants modules to this group.
+     *
+     * ADR 0038: presence is the whole statement. There is no state column on
+     * groupModuleAssoc because a group cannot turn a module OFF -- only a
+     * host can, with a moduleStatusByHost row at msState=0, and that beats
+     * every grant. The old version wrote msState=1 onto every member host,
+     * which is exactly the copy that made a host's own OFF unrepresentable.
+     *
+     * @param array $addArray the items to grant
+     *
+     * @return object
+     */
+    public function addModule($addArray)
+    {
+        $addArray = self::positiveIntIds($addArray);
+        $groupID = (int)$this->get('id');
+        if ($groupID < 1 || count($addArray) < 1) {
+            return $this;
+        }
+        // Before the write: a grant reaches every member (#2384).
+        $this->assertNewGrantInScope(
+            'groupmoduleassociation',
+            'moduleID',
+            $addArray
+        );
+        $insert_values = [];
+        foreach ($addArray as $moduleID) {
+            $insert_values[] = [$groupID, $moduleID];
+        }
+        (new GroupModuleAssociationManager())
+            ->insertBatch(
+                ['groupID', 'moduleID'],
+                $insert_values
+            );
+
+        return $this;
+    }
+    /**
+     * Revokes modules from this group.
+     *
+     * A host that had the module only through this grant loses it. A host
+     * that stated the module on for itself keeps it, because its own row is
+     * a separate fact.
+     *
+     * @param array $removeArray The items to remove
+     *
+     * @return object
+     */
+    public function removeModule($removeArray)
+    {
+        Route::deletemass(
+            'groupmoduleassociation',
+            [
+                'moduleID' => $removeArray,
+                'groupID' => $this->get('id')
+            ]
+        );
+
+        return $this;
+    }
+    /**
+     * Set's the auto logout time for all hosts.
+     *
+     * @param mixed $time the time to set to
+     *
+     * @return object
+     */
+    public function setAlo($time)
+    {
+        // Only the members the user can reach (#2384). An empty list is
+        // refused here: an empty hostID filter would match every host.
+        $targets = $this->targetHostIDs();
+        if (count($targets) < 1) {
+            return $this;
+        }
+        Route::deletemass(
+            'hostautologout',
+            ['hostID' => $targets]
+        );
+        $insert_fields = [
+            'hostID',
+            'time',
+        ];
+        $insert_items = [];
+        foreach ($targets as &$hostID) {
+            $insert_items[] = [
+                $hostID,
+                $time,
+            ];
+            unset($hostID);
+        }
+        (new HostAutoLogoutManager())
+            ->insertBatch(
+                $insert_fields,
+                $insert_items
+            );
+
+        return $this;
+    }
+    /**
+     * Add host to the group.
+     *
+     * Membership is the reach multiplier (ADR 0038): a group's printer,
+     * snapin, software and module grants live on the GROUP row and are
+     * unioned onto every member at read time. Adding a host therefore
+     * hands that host the group's grants -- so a host outside the user's
+     * sites must not be addable, or a site-bounded user reaches a host
+     * (and its grants) in another site.
+     *
+     * Every sibling writer on this object already scope-checks (see
+     * assertNewGrantInScope()); this one did not. The REST arms check the
+     * same association (Route::_assertListsInScope(), Route::_assertEdit-
+     * References()); the UI did not.
+     *
+     * @param array $addArray the host to add
+     *
+     * @throws \Exception code 403 when a host is outside the user's sites
+     *
+     * @return object
+     */
+    public function addHost($addArray)
+    {
+        $addArray = self::positiveIntIds($addArray);
+        $scope = Authorization::scopedObjectIDs('host');
+        if (null !== $scope) {
+            $outside = array_diff($addArray, array_map('intval', $scope));
+            if (count($outside) > 0) {
+                throw new \Exception(
+                    _('This group would hold a host outside your sites.'),
+                    \FOG\Router\HTTPResponseCodes::HTTP_FORBIDDEN
+                );
+            }
+        }
+        return $this->addRemItem(
+            'hosts',
+            $addArray,
+            'merge'
+        );
+    }
+    /**
+     * Remove host from the group.
+     *
+     * @param array $removeArray the host to remove
+     *
+     * @return object
+     */
+    public function removeHost($removeArray)
+    {
+        return $this->addRemItem(
+            'hosts',
+            (array)$removeArray,
+            'diff'
+        );
+    }
+    /**
+     * Add image to all hosts.
+     *
+     * @param int $imageID the image id to associate
+     *
+     * @throws Exception
+     *
+     * @return object
+     */
+    public function addImage($imageID)
+    {
+        $Image = new Image($imageID);
+        if (!$Image->isValid() && is_numeric($imageID)) {
+            throw new \Exception(_('Select a valid image'));
+        }
+        $states = self::fastmerge(
+            self::getQueuedStates(),
+            (array)self::getProgressState()
+        );
+        // Only the members the user can reach (#2384). Nothing to act on means
+        // nothing to write: an empty id filter would match every host.
+        $targets = $this->targetHostIDs();
+        if (count($targets) < 1) {
+            return $this;
+        }
+        $TaskCount = Route::getCount(
+            'task',
+            [
+                'hostID' => $targets,
+                'stateID' => $states
+            ]
+        );
+        if ($TaskCount > 0) {
+            throw new \Exception(_('There is a host in a tasking'));
+        }
+        (new HostManager())
+            ->update(
+                ['id' => $targets],
+                '',
+                ['imageID' => $imageID]
+            );
+
+        return $this;
+    }
+    /**
+     * Sorts hosts into one bucket for each storage group (#2313).
+     *
+     * Pure: it reads nothing. The caller resolves each host's group, and the
+     * order of the buckets does not depend on the order of the hosts, so the
+     * same selection always lists the groups the same way.
+     *
+     * @param array $groupByHost hostID => storage group id.
+     *
+     * @return array<int, array<int>> group id => host ids, by group id.
+     */
+    public static function bucketByStorageGroup(array $groupByHost)
+    {
+        $buckets = [];
+        foreach ($groupByHost as $hostID => $groupID) {
+            $buckets[(int)$groupID][] = (int)$hostID;
+        }
+        ksort($buckets);
+        return $buckets;
+    }
+    /**
+     * Resolves the storage group and master node of each host (#2313).
+     *
+     * Each host goes through Host::resolveStorageTarget(), the rule a
+     * single-host task uses, so a Location plugin answers here as it does
+     * there. The hosts are then bucketed by group. With no listener on
+     * HOST_NEW_SETTINGS every host gets the image's group, which is one
+     * answer, so it is read once and the hosts are not loaded. A host that
+     * cannot be resolved refuses the whole deploy and the message names it.
+     *
+     * Reads and fires a hook. Writes nothing.
+     *
+     * @param array  $hostIDs  The hosts to task.
+     * @param Image  $Image    The image.
+     * @param object $TaskType The task type, as Route::getItem('tasktype')
+     *                         returns it.
+     *
+     * @throws \Exception When a host's group is not valid, lacks the image or
+     *                    has no master node.
+     *
+     * @return array One entry for each group, by group id: group
+     *               (StorageGroup), node (its master StorageNode) and
+     *               hostIDs.
+     */
+    private function _multicastBuckets(array $hostIDs, $Image, $TaskType)
+    {
+        // The shortcut rule: when nothing listens on HOST_NEW_SETTINGS, the
+        // target depends only on the image, so one resolution serves every host.
+        $listening = self::$HookManager->hasListeners('HOST_NEW_SETTINGS');
+        $shared = null;
+        $targets = [];
+        $groupByHost = [];
+        foreach ($hostIDs as $hostID) {
+            // A copy for each host: the hook receives the type by reference.
+            $type = $TaskType;
+            if (!$listening) {
+                if (null === $shared) {
+                    $shared = (new Host())
+                        ->resolveStorageTarget($Image, $type, true);
+                }
+                $target = $shared;
+            } else {
+                $Host = new Host($hostID);
+                try {
+                    $target = $Host->resolveStorageTarget($Image, $type, true);
+                } catch (\Exception $e) {
+                    throw new \Exception(
+                        sprintf('%s: %s', $Host->get('name'), $e->getMessage()),
+                        (int)$e->getCode()
+                    );
+                }
+            }
+            $groupID = (int)$target['group']->get('id');
+            $targets[$groupID] = $target;
+            $groupByHost[$hostID] = $groupID;
+        }
+        $buckets = [];
+        foreach (self::bucketByStorageGroup($groupByHost) as $groupID => $ids) {
+            $buckets[$groupID] = [
+                'group' => $targets[$groupID]['group'],
+                'node' => $targets[$groupID]['node'],
+                'hostIDs' => $ids
+            ];
+        }
+        return $buckets;
+    }
+    /**
+     * Splits the hosts of one storage group into its standard and slow
+     * sessions (#2391).
+     *
+     * The slow hosts are the ones the admin left on Slow. A group with only
+     * one of the two kinds keeps one session: every host is standard then.
+     * Pure, so the plan before the cancel and the sessions after it use the
+     * same rule.
+     *
+     * @param array $hostIDs     The hosts of the group.
+     * @param array $slowHostIDs The hosts the admin left on Slow.
+     *
+     * @return array standard and slow, each a list of host ids.
+     */
+    private static function _speedParts(array $hostIDs, array $slowHostIDs)
+    {
+        $hostIDs = array_values($hostIDs);
+        $slow = array_values(array_intersect($hostIDs, $slowHostIDs));
+        $standard = array_values(array_diff($hostIDs, $slow));
+        if (!$slow || !$standard) {
+            return ['standard' => $hostIDs, 'slow' => []];
+        }
+        return ['standard' => $standard, 'slow' => $slow];
+    }
+    /**
+     * The storage groups of a multicast deploy that hold hosts much slower
+     * than the rest (#2391).
+     *
+     * Runs HostImagingRate::suggestSplit() on each bucket and keeps the
+     * buckets whose answer is `split`. Reads only; writes nothing.
+     *
+     * @param array $buckets    The result of _multicastBuckets().
+     * @param int   $imageBytes The image size, from _imageBytes().
+     *
+     * @return array storage group id => its suggestion: hosts, split and
+     *               predicted.
+     */
+    private static function _speedSuggestions(array $buckets, int $imageBytes)
+    {
+        $found = [];
+        foreach ($buckets as $groupID => $bucket) {
+            $suggestion = HostImagingRate::suggestSplit(
+                $bucket['hostIDs'],
+                $imageBytes
+            );
+            if ($suggestion['split']) {
+                $found[$groupID] = $suggestion;
+            }
+        }
+        return $found;
+    }
+    /**
+     * The size of an image, in bytes, as the image page sums it (#2469).
+     *
+     * The size column holds one size per partition, joined by colons.
+     *
+     * @param Image $Image The image.
+     *
+     * @return int 0 when the size is empty or unknown.
+     */
+    private static function _imageBytes(Image $Image)
+    {
+        return (int)array_sum(
+            array_map('intval', explode(':', (string)$Image->get('size')))
+        );
+    }
+    /**
+     * The hosts the speed rule marks slow, for a deploy that applies the
+     * rule without asking (#2466).
+     *
+     * Only the storage groups with a suggestion count: a group whose hosts
+     * are all slow, or all standard, keeps one session, as 'ask' would.
+     *
+     * @param array $buckets    The result of _multicastBuckets().
+     * @param int   $imageBytes The image size, from _imageBytes().
+     *
+     * @return array<int> The slow host ids.
+     */
+    private static function _suggestedSlowHosts(array $buckets, int $imageBytes)
+    {
+        $slow = [];
+        foreach (self::_speedSuggestions($buckets, $imageBytes) as $suggestion) {
+            foreach ($suggestion['hosts'] as $hostID => $host) {
+                if ($host['slow']) {
+                    $slow[] = (int)$hostID;
+                }
+            }
+        }
+        return $slow;
+    }
+    /**
+     * How many hosts a multicast deploy tasked, and how many of them went to
+     * a slow session (#2466).
+     *
+     * The group deploy page and the scheduler report an automatic split
+     * with these counts.
+     *
+     * @param mixed $made The return value of createImagePackage(). Only a
+     *                    multicast deploy's has `sessions`; any other counts
+     *                    as no host.
+     *
+     * @return array slow and total, each a number of hosts.
+     */
+    public static function speedSplitCounts($made)
+    {
+        $slow = 0;
+        $total = 0;
+        $sessions = is_array($made) ? ($made['sessions'] ?? []) : [];
+        foreach ($sessions as $session) {
+            $count = count($session['hostIDs']);
+            $total += $count;
+            if (!empty($session['slow'])) {
+                $slow += $count;
+            }
+        }
+        return ['slow' => $slow, 'total' => $total];
+    }
+    /**
+     * Refuses a multicast deploy whose storage group holds hosts much slower
+     * than the rest, until the admin answers (#2391 phase 2).
+     *
+     * Runs HostImagingRate::suggestSplit() on each bucket. When any bucket
+     * has a suggestion, it throws with the hosts of those buckets, by name,
+     * and each bucket's predicted times (#2469). Reads only; writes nothing.
+     *
+     * @param array $buckets    The result of _multicastBuckets().
+     * @param int   $imageBytes The image size, from _imageBytes().
+     *
+     * @throws MulticastSpeedSplitSuggested When a bucket has a suggestion.
+     *
+     * @return void
+     */
+    private function _assertNoSpeedSplit(array $buckets, int $imageBytes)
+    {
+        $found = self::_speedSuggestions($buckets, $imageBytes);
+        if (!$found) {
+            return;
+        }
+        $ids = [];
+        foreach ($found as $suggestion) {
+            $ids = array_merge($ids, array_keys($suggestion['hosts']));
+        }
+        $names = [];
+        foreach (Route::getIds('host', ['id' => $ids], ['id', 'name']) as $row) {
+            $names[(int)$row['id']] = (string)$row['name'];
+        }
+        $list = [];
+        $slow = 0;
+        foreach ($found as $groupID => $suggestion) {
+            $entry = [
+                'groupID' => (int)$groupID,
+                'group' => (string)$buckets[$groupID]['group']->get('name'),
+                'hosts' => [],
+                // one, average and last in seconds, or null (#2469).
+                'predicted' => $suggestion['predicted']
+            ];
+            foreach ($suggestion['hosts'] as $hostID => $host) {
+                $entry['hosts'][] = [
+                    'id' => (int)$hostID,
+                    'name' => $names[$hostID] ?? (string)$hostID,
+                    'median' => $host['median'],
+                    'failing' => $host['failing'],
+                    'slow' => $host['slow']
+                ];
+                $slow += $host['slow'] ? 1 : 0;
+            }
+            $list[] = $entry;
+        }
+        throw new MulticastSpeedSplitSuggested(
+            sprintf(
+                /* translators: %d is a number of hosts */
+                ngettext(
+                    '%d host images much more slowly than the others, or has '
+                    . 'a failing disk. A multicast session moves at the speed '
+                    . 'of its slowest host.',
+                    '%d hosts image much more slowly than the others, or have '
+                    . 'a failing disk. A multicast session moves at the speed '
+                    . 'of its slowest host.',
+                    $slow
+                ),
+                $slow
+            ),
+            $list
+        );
+    }
+    /**
+     * The groups and host counts of a set of buckets, as a list and as text.
+     *
+     * @param array $buckets The result of _multicastBuckets().
+     *
+     * @return array list (groupID, name, hostCount for each) and text.
+     */
+    private static function _bucketSummary(array $buckets)
+    {
+        $parts = [];
+        $list = [];
+        foreach ($buckets as $groupID => $bucket) {
+            $name = (string)$bucket['group']->get('name');
+            $count = count($bucket['hostIDs']);
+            $list[] = [
+                'groupID' => (int)$groupID,
+                'name' => $name,
+                'hostCount' => $count
+            ];
+            $parts[] = sprintf(
+                /* translators: %1$s is a storage group name,
+                   %2$d a number of hosts */
+                ngettext(
+                    '%1$s: %2$d host',
+                    '%1$s: %2$d hosts',
+                    $count
+                ),
+                $name,
+                $count
+            );
+        }
+        return ['list' => $list, 'text' => implode(', ', $parts)];
+    }
+    /**
+     * Refuses a scheduled multicast whose hosts use two or more storage
+     * groups (#2313).
+     *
+     * A schedule has nobody to ask at run time, and it cannot hold a split
+     * confirmation, so a spanning one would be skipped at every run. Refuse it
+     * when it is saved. Location can still change after the save, so the
+     * scheduler keeps its own skip as a backstop. Reads and fires a hook;
+     * writes nothing.
+     *
+     * @param object $TaskType The task type, as Route::getItem('tasktype')
+     *                         returns it.
+     * @param int    $imageID  The image the schedule picked, or 0 for the
+     *                         lowest image id among the hosts, as a run
+     *                         chooses.
+     *
+     * @throws MulticastSplitRequired When the hosts use two or more groups.
+     *                                Its code is 400 and it is marked
+     *                                scheduled.
+     *
+     * @return void
+     */
+    public function assertScheduledMulticastUsesOneGroup($TaskType, $imageID = 0)
+    {
+        $hostIDs = array_values((array)$this->get('hosts'));
+        if (!$TaskType->isMulticast || count($hostIDs) < 1) {
+            return;
+        }
+        if ((int)$imageID > 0) {
+            $Image = new Image((int)$imageID);
+        } else {
+            $Image = new Image(
+                self::minId(Route::getIds('host', ['id' => $hostIDs], 'imageID'))
+            );
+        }
+        if (!$Image->isValid()) {
+            return;
+        }
+        $buckets = $this->_multicastBuckets($hostIDs, $Image, $TaskType);
+        if (count($buckets) < 2) {
+            return;
+        }
+        $summary = self::_bucketSummary($buckets);
+        throw new MulticastSplitRequired(
+            sprintf(
+                /* translators: %1$d is a number of storage groups, %2$s the
+                   groups and their host counts */
+                _(
+                    'A scheduled multicast must use one storage group, and '
+                    . 'these hosts use %1$d (%2$s). Start it now and split '
+                    . 'it, or schedule the hosts of each storage group '
+                    . 'separately.'
+                ),
+                count($buckets),
+                $summary['text']
+            ),
+            $summary['list'],
+            \FOG\Router\HTTPResponseCodes::HTTP_BAD_REQUEST,
+            true
+        );
+    }
+    /**
+     * The filter for the active tasks that keep a host out of a group task.
+     *
+     * One definition, so createImagePackage() and getTaskConflicts() agree on
+     * which hosts are skipped (#2213).
+     *
+     * Public and static so MulticastSession::retryHosts() leaves out the same
+     * hosts a group task would skip, with no second definition to drift
+     * (#2259).
+     *
+     * @param array $hostids The host ids to check.
+     * @param array $typeIDs The task type's init ids.
+     *
+     * @return array
+     */
+    public static function activeTaskFilter($hostids, $typeIDs)
+    {
+        return [
+            'hostID' => $hostids,
+            'stateID' => self::fastmerge(
+                self::getQueuedStates(),
+                (array)self::getProgressState()
+            ),
+            'typeID' => $typeIDs
+        ];
+    }
+    /**
+     * The task ids a "replace" choice may cancel: the queued ones (#2213).
+     *
+     * @param array $conflicts The list from getTaskConflicts().
+     *
+     * @return array<int>
+     */
+    public static function replaceableTaskIDs(array $conflicts)
+    {
+        $ids = [];
+        foreach ($conflicts as $conflict) {
+            if ($conflict['cancelable']) {
+                $ids[] = (int)$conflict['taskID'];
+            }
+        }
+        return $ids;
+    }
+    /**
+     * The member hosts that createImagePackage() would skip, and why.
+     *
+     * Each entry is a host holding an active task of the same type family.
+     * Only a QUEUED task may be canceled: a checked-in or in-progress task
+     * is running and is never cancelable (#2213).
+     *
+     * @param array $typeIDs The task type's init ids.
+     *
+     * @return array A list of arrays: taskID, hostID, hostName, typeName,
+     *               stateID, stateName, cancelable.
+     */
+    public function getTaskConflicts(array $typeIDs)
+    {
+        // The same hosts createImagePackage() acts on (#2384), so a conflict
+        // list never names a host the user cannot reach.
+        $hostids = $this->targetHostIDs();
+        if (count($hostids) < 1) {
+            return [];
+        }
+        // One query for the tasks, then one each for the host, type and
+        // state names. The names are looked up by id, not per task.
+        $tasks = Route::getIds(
+            'task',
+            self::activeTaskFilter($hostids, $typeIDs),
+            ['id', 'hostID', 'typeID', 'stateID']
+        );
+        if (count($tasks ?: []) < 1) {
+            return [];
+        }
+        $names = [];
+        foreach ([
+            'host' => 'hostID',
+            'tasktype' => 'typeID',
+            'taskstate' => 'stateID'
+        ] as $class => $key) {
+            $ids = array_values(
+                array_unique(array_column($tasks, $key))
+            );
+            $names[$class] = [];
+            foreach (
+                Route::getIds($class, ['id' => $ids], ['id', 'name'])
+                as $row
+            ) {
+                $names[$class][(int)$row['id']] = (string)$row['name'];
+            }
+        }
+        $queued = (int)self::getQueuedState();
+        $conflicts = [];
+        foreach ($tasks as $task) {
+            $stateID = (int)$task['stateID'];
+            $conflicts[] = [
+                'taskID' => (int)$task['id'],
+                'hostID' => (int)$task['hostID'],
+                'hostName' => $names['host'][(int)$task['hostID']] ?? '',
+                'typeName' => $names['tasktype'][(int)$task['typeID']] ?? '',
+                'stateID' => $stateID,
+                'stateName' => $names['taskstate'][$stateID] ?? '',
+                'cancelable' => $stateID === $queued
+            ];
+        }
+        return $conflicts;
+    }
+    /**
+     * Creates image packages for all hosts associated.
+     *
+     * @param object $TaskType      the tasktype getter's object, as
+     *                              Route::getItem('tasktype') returns it --
+     *                              not a TaskType, and never an id
+     * @param string $taskName      the name of the tasking
+     * @param bool   $shutdown      whether to shutdown the hosts
+     * @param bool   $debug         is tasking debug
+     * @param mixed  $deploySnapins All, false, or specified snapin
+     * @param bool   $isGroupTask   will always be true here
+     * @param string $username      username creating the task
+     * @param string $passreset     which account to reset if pass reset
+     * @param mixed  $sessionjoin   the multicast session to join
+     * @param bool   $wol           whether to wake on lan or not
+     * @param bool   $bypassbitlocker reserved to align Host/Group signatures.
+     *                                Group tasking does not use this value.
+     * @param bool   $snapinAbortOnFailure abort remaining snapins on failure?
+     * @param int    $sessExpected    reserved to align Host/Group signatures.
+     *                                Group tasking does not use this value.
+     * @param int    $sessMaxwait     reserved to align Host/Group signatures.
+     *                                Group tasking does not use this value.
+     * @param bool   $cancelSnapins   a capture cancels the queued snapins of
+     *                                the hosts it tasks instead of being
+     *                                refused over them (forum 18325). A
+     *                                Deploy always cancels them.
+     * @param int    $family          the IP family the multicast session is
+     *                                sent in: 0 Auto, 4 or 6 (#2152).
+     * @param int    $imageID         the image every task row carries (#2213).
+     *                                0 keeps the old choice: the lowest image
+     *                                id among the member hosts.
+     * @param array  $replaceTaskIDs  ids of QUEUED tasks (from
+     *                                getTaskConflicts()) to cancel so their
+     *                                hosts are tasked too (#2213). Imaging
+     *                                types only. They are canceled only
+     *                                once every check has passed, and only
+     *                                if still queued. This method does not
+     *                                check permissions: the caller must
+     *                                hold task.task before it passes ids.
+     * @param array<int>|null $leftOutHostIDs set to the ids of hosts left out because
+     *                                a task to replace was no longer queued
+     *                                when the cancel ran.
+     *
+     * @param-out array<int> $leftOutHostIDs
+     *
+     * @param bool   $splitByStorageGroup confirms a multicast deploy whose
+     *                                hosts resolve to different storage groups
+     *                                (#2313). One session has one sender, which
+     *                                runs on one group's master node, so the
+     *                                deploy then makes one session for each
+     *                                group. Without it such a deploy creates
+     *                                nothing and throws
+     *                                MulticastSplitRequired. A deploy whose
+     *                                hosts share one group ignores it.
+     * @param string $speedSplit      what a multicast deploy does about hosts
+     *                                much slower than the rest (#2391): 'ask'
+     *                                runs HostImagingRate::suggestSplit() on
+     *                                each storage group and, when one has a
+     *                                suggestion, creates nothing and throws
+     *                                MulticastSpeedSplitSuggested; 'keep'
+     *                                makes one session per group, as before;
+     *                                'apply' puts $slowHostIDs in a session
+     *                                of their own in each group; 'auto'
+     *                                (#2466) applies the suggestion without
+     *                                asking when the group's autoSpeedSplit
+     *                                is on, and acts as 'keep' when it is
+     *                                off. It never throws
+     *                                MulticastSpeedSplitSuggested. The
+     *                                default never asks, so the REST route is
+     *                                unchanged. The scheduler passes 'auto'
+     *                                for a group task.
+     * @param array  $slowHostIDs     the hosts the admin left on Slow. Read
+     *                                with 'apply' only. Each must be a host
+     *                                of the deploy. 'auto' ignores it and
+     *                                uses the hosts the rule marks slow.
+     * @param bool   $firmwareFirst   a unicast Deploy (type 1) installs the
+     *                                approved firmware updates before it
+     *                                images (#2457). Stored '0' for every
+     *                                other type. The caller checks the
+     *                                tasktype.30 permission.
+     *
+     * @throws \FOG\Exception\MulticastSplitRequired When the hosts span
+     *                                storage groups and the split is not
+     *                                confirmed.
+     * @throws \FOG\Exception\MulticastSpeedSplitSuggested With 'ask', when
+     *                                a storage group holds slow and standard
+     *                                hosts.
+     *
+     * @return array For a multicast deploy, `sessions`: one entry for each
+     *               session made, with sessionID, taskIDs, storageGroupID,
+     *               storageGroup (name), hostIDs and slow. For any other
+     *               task the batch insert's result.
+     */
+    public function createImagePackage(
+        $TaskType,
+        $taskName = '',
+        $shutdown = false,
+        $debug = false,
+        $deploySnapins = false,
+        $isGroupTask = true,
+        $username = '',
+        $passreset = '',
+        $sessionjoin = false,
+        $wol = false,
+        $bypassbitlocker = false,
+        $snapinAbortOnFailure = false,
+        $sessExpected = 0,
+        $sessMaxwait = 0,
+        $cancelSnapins = false,
+        $family = NodeAddress::FAMILY_AUTO,
+        $imageID = 0,
+        array $replaceTaskIDs = [],
+        &$leftOutHostIDs = null,
+        $splitByStorageGroup = false,
+        $speedSplit = 'keep',
+        array $slowHostIDs = [],
+        $firmwareFirst = false
+    ) {
+        if (!in_array($speedSplit, ['ask', 'keep', 'apply', 'auto'], true)) {
+            throw new \Exception(_('Invalid choice for the slow hosts'));
+        }
+        $slowHostIDs = 'apply' === $speedSplit
+            ? array_values(array_unique(array_map('intval', $slowHostIDs)))
+            : [];
+        $leftOutHostIDs = [];
+        $dropped = [];
+        // Replacing a task makes sense for an imaging type only: the other
+        // arms do not use $hostids.
+        $replaceTaskIDs = $TaskType->isImagingTask
+            ? array_map('intval', $replaceTaskIDs) : [];
+        // Only a deploy (Multi-Cast included) takes a picked image: a capture
+        // writes INTO its image, so a pick there would overwrite a different
+        // image than the host's own.
+        $chosenImageID = $TaskType->isDeploy ? (int)$imageID : 0;
+        $taskName .= ' - '
+            . $this->get('name')
+            . ' '
+            . self::niceDate()->format('Y-m-d H:i:s');
+        // Only the members the user can reach are tasked (#2384). The list is
+        // read once and passed on: the helpers below take it, they do not
+        // read get('hosts') again.
+        $targets = $this->targetHostIDs();
+        // Two lists on purpose. $targets is every member the user can reach:
+        // the "No hosts to task" check, wake-on-LAN, and the non-imaging
+        // arms. $hostids starts as the same list and shrinks to the members
+        // the IMAGING arms task: busy hosts and replaced-task drops leave it.
+        $hostids = $targets;
+        $hostCount = count($targets);
+        if ($hostCount < 1) {
+            throw new \Exception(_('No hosts to task'));
+        }
+        // The admin marks slow hosts from the hosts of this deploy only. An
+        // id outside it refuses the deploy before anything is written. A
+        // slow id that a later step drops is ignored, as its host is.
+        if (array_diff($slowHostIDs, array_map('intval', $targets))) {
+            throw new \Exception(
+                _('A host marked slow is not one of the hosts to task')
+            );
+        }
+        // A host is skipped when it holds an active task, unless every such
+        // task is one to replace (canceled later, past the checks).
+        $busy = [];
+        foreach (Route::getIds(
+            'task',
+            self::activeTaskFilter($hostids, $TaskType->initIDs),
+            ['id', 'hostID']
+        ) as $active) {
+            if (!in_array((int)$active['id'], $replaceTaskIDs, true)) {
+                $busy[] = $active['hostID'];
+            }
+        }
+        $hostids = array_diff($hostids, $busy);
+        if (count($hostids ?: []) < 1) {
+            throw new \Exception(_('No hosts available to task'));
+        }
+        $imagingTypes = $TaskType->isImagingTask;
+        // A host with a queued snapin task is not excluded above, because its
+        // task type is not an init type. Refuse a capture over its snapins
+        // unless the caller asked to cancel them (forum 18325). The refusal
+        // writes nothing; the cancel waits until each arm below is past its
+        // checks, so a refused task cancels nothing.
+        $cancelFirst = $TaskType->isDeploy
+            || ($TaskType->isCapture && $cancelSnapins);
+        if ($imagingTypes && $TaskType->isCapture && !$cancelSnapins) {
+            Host::assertNoQueuedSnapinsForCapture($hostids);
+        }
+        $now = $this->niceDate();
+        // insertBatch() returns [insertID, affectedRows], which is what this
+        // method documents itself as returning. Only one of the three
+        // branches below was capturing it, so every other path fell off the
+        // end reading an undefined $stat -- a warning on PHP 8, and a null
+        // return where an array was promised. A wake-up task runs no batch at
+        // all, so the empty array is its honest answer.
+        $stat = [];
+        if ($imagingTypes) {
+            if ($chosenImageID > 0) {
+                // The admin picked the image (#2213). The task rows carry it;
+                // the hosts keep their own assigned image.
+                $Image = new Image($chosenImageID);
+            } else {
+                $find = ['id' => $hostids];
+                $lowestImageID = self::minId(
+                    Route::getIds('host', $find, 'imageID')
+                );
+                $Image = new Image($lowestImageID);
+            }
+            if (!$Image->isValid()) {
+                throw new \Exception(_('Image is not valid'));
+            }
+            if (!$Image->get('isEnabled')) {
+                throw new \Exception(_('Image is not enabled'));
+            }
+            $StorageGroup = $Image->getStorageGroup();
+            if (!$StorageGroup->isValid()) {
+                throw new \Exception(_('The image storage group assigned is not valid'));
+            }
+            $StorageNode = $StorageGroup->getMasterStorageNode();
+            if (!$StorageNode->isValid()) {
+                throw new \Exception(_('Unable to find master Storage Node'));
+            }
+            if ($TaskType->isMulticast) {
+                // Each host goes to the storage group the single-host path
+                // would pick for it (#2313), so a Location plugin decides
+                // here as it does for one host. Hosts in one group make one
+                // session, as before. Hosts in several cannot share one: the
+                // sender runs on a single group's master. Nothing is written
+                // until the admin has confirmed the split.
+                $buckets = $this->_multicastBuckets(
+                    array_values($hostids),
+                    $Image,
+                    $TaskType
+                );
+                if (count($buckets) > 1 && !$splitByStorageGroup) {
+                    $summary = self::_bucketSummary($buckets);
+                    throw new MulticastSplitRequired(
+                        sprintf(
+                            /* translators: %1$d is a number of storage
+                               groups, %2$s the groups and their host counts */
+                            _(
+                                'The hosts use %1$d storage groups (%2$s). '
+                                . 'A multicast session streams from one '
+                                . 'storage group, so each group needs its '
+                                . 'own session.'
+                            ),
+                            count($buckets),
+                            $summary['text']
+                        ),
+                        $summary['list']
+                    );
+                }
+                // The speed check (#2391), within each storage group, so a
+                // session never mixes groups. Only 'ask' and 'auto' read the
+                // rates. 'ask' writes nothing before it throws. The rule and
+                // each session's prediction use the image's size (#2469).
+                $imageBytes = self::_imageBytes($Image);
+                if ('ask' === $speedSplit) {
+                    $this->_assertNoSpeedSplit($buckets, $imageBytes);
+                }
+                // 'auto' (#2466): with the group's setting on, the hosts the
+                // rule marks slow are split off as 'apply' does with the
+                // admin's list. With it off, no rate is read: 'keep'. The
+                // list comes from the buckets, so every id is a deploy host.
+                if ('auto' === $speedSplit && $this->get('autoSpeedSplit')) {
+                    $slowHostIDs = self::_suggestedSlowHosts(
+                        $buckets,
+                        $imageBytes
+                    );
+                }
+                // The sessions of each group. With 'apply' (or 'auto' on),
+                // the group's slow hosts get a session of their own beside
+                // its standard hosts.
+                // A group with only one of the two kinds keeps one session.
+                $planned = [];
+                foreach ($buckets as $groupID => $bucket) {
+                    $planned[] = $groupID . ':standard';
+                    if (self::_speedParts($bucket['hostIDs'], $slowHostIDs)['slow']) {
+                        $planned[] = $groupID . ':slow';
+                    }
+                }
+                // Capacity and the ports come first, as they always did, so a
+                // full server or an exhausted port pool refuses before
+                // anything is canceled below. Every session's share is asked
+                // for here, before the first is saved, so a split never
+                // leaves the first sessions standing when a later one is
+                // refused (#2313). The ports are picked together: the saved
+                // sessions are all activePorts() can see, so each pick has to
+                // be told the ones already taken (#2259).
+                MulticastSession::assertCapacity(count($planned));
+                $ports = [];
+                foreach ($planned as $key) {
+                    $ports[$key] = MulticastSession::allocatePort(
+                        array_values($ports)
+                    );
+                }
+                // Past assertCapacity() and every other check: cancel the
+                // leftover snapins of the hosts being tasked, just before
+                // their task rows are written (forum 18325). The tasks to
+                // replace go first, in the same place (#2213).
+                //
+                // NOT ATOMIC. The replace-cancel and the snapin cancel run
+                // before any session is created, and nothing undoes them. The
+                // sessions below are created one after another, each by
+                // createForHosts() with no transaction around the set. A
+                // database failure after the first session leaves that
+                // session standing, with its tasks, and the later groups get
+                // none. Capacity and the ports are checked above so that the
+                // failures that can be expected leave nothing behind.
+                $hostids = $this->_cancelReplaced(
+                    $hostids,
+                    $TaskType->initIDs,
+                    $replaceTaskIDs,
+                    $dropped
+                );
+                if ($cancelFirst) {
+                    Host::cancelQueuedSnapins(array_values($hostids));
+                }
+                // A host the cancel above dropped is no longer tasked.
+                $remaining = array_map('intval', array_values($hostids));
+                $stat = ['sessions' => []];
+                // The session, its task rows and their association rows are
+                // one helper now, shared with Retry incomplete hosts (#2259).
+                // The session is saved after the cancels above instead of
+                // before them, so a refused cancel leaves no empty session.
+                foreach ($buckets as $groupID => $bucket) {
+                    // Split again over the hosts the cancel left. A dropped
+                    // host can leave one kind only: one session then, on the
+                    // group's standard port.
+                    $kinds = self::_speedParts(
+                        array_intersect($bucket['hostIDs'], $remaining),
+                        $slowHostIDs
+                    );
+                    // Two sessions of one deploy must differ by name.
+                    $baseName = count($buckets) > 1
+                        ? $taskName . ' - ' . $bucket['group']->get('name')
+                        : $taskName;
+                    foreach ($kinds as $kind => $bucketHosts) {
+                        if (count($bucketHosts) < 1) {
+                            continue;
+                        }
+                        $sessionName = 'slow' === $kind
+                            ? $baseName . ' - slow'
+                            : $baseName;
+                        $made = MulticastSession::createForHosts(
+                            $bucketHosts,
+                            $TaskType,
+                            $Image,
+                            $bucket['group'],
+                            $bucket['node'],
+                            $sessionName,
+                            $username,
+                            $shutdown,
+                            $debug,
+                            $wol,
+                            $passreset,
+                            $family,
+                            $ports[$groupID . ':' . $kind],
+                            // Every session stores its predicted time, split
+                            // or not, so field data can check the model
+                            // (#2469). NULL when no host has history.
+                            HostImagingRate::predictSeconds(
+                                $bucketHosts,
+                                $imageBytes
+                            )
+                        );
+                        $stat['sessions'][] = [
+                            'sessionID' => $made['sessionID'],
+                            'taskIDs' => $made['taskIDs'],
+                            'storageGroupID' => (int)$groupID,
+                            'storageGroup' => (string)$bucket['group']->get('name'),
+                            'hostIDs' => $bucketHosts,
+                            'slow' => 'slow' === $kind
+                        ];
+                    }
+                }
+                $this->_createSnapinTasking(
+                    $now,
+                    -1,
+                    $snapinAbortOnFailure,
+                    $remaining
+                );
+            } elseif ($TaskType->isDeploy || $TaskType->isCapture) {
+                // Capture shares the deploy insert: the two differ only by
+                // typeID, which is already a parameter. There used to be no
+                // capture arm at all, so a capture arrived here, matched
+                // nothing, and left without a row -- and the caller then
+                // reported "Tasking created" over an empty tasks table
+                // (#1677). It was reachable from the host list, whose
+                // selection tasking goes through this method on an unsaved
+                // Group for every task type, and from a POST /group/{id}/task.
+                //
+                // Capture is a one-host task type (ttIsAccess='host'):
+                // several hosts writing the same image at once would corrupt
+                // it. The host list refuses a bigger selection before it gets
+                // here; the API does not, so refuse it here too rather than
+                // silently create the race.
+                //
+                // ->name, not ->get('name'): both callers hand this method
+                // the tasktype getter's object, not a TaskType.
+                if ($TaskType->isCapture && count($hostids ?: []) > 1) {
+                    throw new \Exception(
+                        sprintf(
+                            _('%s can only be run on one host at a time'),
+                            $TaskType->name
+                        )
+                    );
+                }
+                // Under Require Verified a deploy needs a verified copy in one
+                // of the image's groups (#2429), not only its primary one: a
+                // plugin routes each host to a group at PXE boot. Refused
+                // here, before the cancels below, so the refusal changes
+                // nothing. PXE boot picks the verified node.
+                if ($TaskType->isDeploy) {
+                    DeployPolicy::assertImageHasVerifiedCopy($Image);
+                }
+                // Past the one-host check: cancel the leftover snapins of the
+                // hosts being tasked, just before their task rows are written
+                // (forum 18325). The tasks to replace go first, in the same
+                // place (#2213).
+                $hostids = $this->_cancelReplaced(
+                    $hostids,
+                    $TaskType->initIDs,
+                    $replaceTaskIDs,
+                    $dropped
+                );
+                if ($cancelFirst) {
+                    Host::cancelQueuedSnapins(array_values($hostids));
+                }
+                $hostIDs = array_values($hostids);
+                $hostCount = count($hostIDs);
+                $Hosts = Route::getList(
+                    'host',
+                    ['id' => $hostIDs]
+                );
+                $imageMap = [];
+                foreach ($Hosts as $Host) {
+                    $imageMap[$Host->id] = $Host->imageID;
+                }
+                $batchFields = [
+                    'name',
+                    'createdBy',
+                    'hostID',
+                    'isForced',
+                    'stateID',
+                    'typeID',
+                    'storagegroupID',
+                    'storagenodeID',
+                    'wol',
+                    'imageID',
+                    'shutdown',
+                    'isDebug',
+                    'passreset',
+                    'NFSLastMemberID',
+                    'firmwareFirst'
+                ];
+                // #2457: only a type 1 Deploy keeps the flag.
+                $fwFirst = ($firmwareFirst && TaskType::DEPLOY == $TaskType->id)
+                    ? 1
+                    : 0;
+                $batchTask = [];
+                for ($i = 0; $i < $hostCount; ++$i) {
+                    $batchTask[] = [
+                        $taskName,
+                        $username,
+                        $hostIDs[$i],
+                        0,
+                        self::getQueuedState(),
+                        $TaskType->id,
+                        $StorageNode->getStorageGroup()->get('id'),
+                        $StorageNode->get('id'),
+                        $wol,
+                        // A picked image (#2213) goes on every row; otherwise
+                        // each row keeps its host's own image as before.
+                        $chosenImageID > 0
+                            ? $chosenImageID
+                            : ($imageMap[$hostIDs[$i]] ?? 0),
+                        $shutdown,
+                        $debug,
+                        $passreset,
+                        $StorageNode->get('id'),
+                        $fwFirst
+                    ];
+                }
+                if (count($batchTask ?: []) > 0) {
+                    $stat = (new TaskManager())
+                        ->insertBatch(
+                            $batchFields,
+                            $batchTask
+                        );
+                }
+                unset(
+                    $hostCount,
+                    $batchTask,
+                    $first_id,
+                    $affected_rows,
+                    $ids,
+                    $multicastsessionassocs
+                );
+                if ($TaskType->isSnapinTask) {
+                    $this->_createSnapinTasking(
+                        $now,
+                        $deploySnapins,
+                        $snapinAbortOnFailure,
+                        $hostIDs
+                    );
+                }
+            }
+        } elseif ($TaskType->isSnapinTasking) {
+            // $targets, not $hostids: a non-imaging task never skips a busy
+            // host, the same rule the single-host path uses
+            // (Host::createImagePackage).
+            $hostIDs = $this->_createSnapinTasking(
+                $now,
+                $deploySnapins,
+                $snapinAbortOnFailure,
+                array_values($targets)
+            );
+            $hostCount = count($hostIDs ?: []);
+            $batchFields = [
+                'name',
+                'createdBy',
+                'hostID',
+                'stateID',
+                'typeID',
+                'wol',
+                'shutdown'
+            ];
+            $batchTask = [];
+            for ($i = 0; $i < $hostCount; ++$i) {
+                $batchTask[] = [
+                    $taskName,
+                    $username,
+                    $hostIDs[$i],
+                    self::getQueuedState(),
+                    $TaskType->id,
+                    $wol,
+                    $shutdown
+                ];
+            }
+            if (count($batchTask ?: []) > 0) {
+                $stat = (new TaskManager())
+                    ->insertBatch($batchFields, $batchTask);
+            }
+        } else {
+            if ($TaskType->id != TaskType::WAKE_UP) {
+                // $targets, not $hostids: a non-imaging task never skips a
+                // busy host, the same rule the single-host path uses
+                // (Host::createImagePackage).
+                $hostIDs = array_values($targets);
+                // Drop members the Secure Boot enrollment task cannot run on.
+                //
+                // The same refusal Host::createImagePackage() makes, at the
+                // only other place it can be made: a non-imaging group task
+                // never calls that method -- it batch-inserts straight over
+                // the member ids -- so a check written only there covers the
+                // single-host path and silently misses every group.
+                //
+                // FILTERS rather than throwing, which is the one way this
+                // deliberately differs from the single-host case. A group is
+                // a mixed bag by nature and ADR 0008 gives ttIsAccess='both'
+                // precisely so a batch in the same state can be scheduled at
+                // once; refusing the whole group because one member came back
+                // from a firmware change with Secure Boot already on would
+                // make the group path useless for the case it exists for.
+                //
+                // Unreported members are KEPT, matching isEnrollmentTarget():
+                // nothing is known until a host PXE boots, and silently
+                // dropping every not-yet-seen host would empty the group on
+                // the first day this shipped.
+                //
+                // Only reads a value each host reported about itself, so the
+                // worst a spoofed state does is add or remove that one host
+                // from its own task. See ADR 0029.
+                //
+                // One row-load per member, matching setSnapinOrder() above
+                // rather than reaching for a lighter query. Deliberate: this
+                // runs only for an explicitly scheduled enrollment, which is a
+                // rare and considered operation, and the batch insert that
+                // follows dominates it on any group big enough to notice.
+                if (TaskType::ENROLL_SECUREBOOT == $TaskType->id) {
+                    $eligible = [];
+                    foreach ((array)$hostIDs as $hostID) {
+                        $Host = new Host($hostID);
+                        if (!$Host->isValid()) {
+                            continue;
+                        }
+                        if (SecureBootState::isEnrollmentTarget(
+                            $Host->get('sbstate')
+                        )) {
+                            $eligible[] = $hostID;
+                        }
+                    }
+                    if (count($eligible) < 1) {
+                        throw new \Exception(
+                            _(
+                                'No host in this group can run Secure Boot '
+                                . 'enrollment. Every member last reported a '
+                                . 'firmware state the task cannot work on -- '
+                                . 'see the Secure Boot column on the host '
+                                . 'list.'
+                            )
+                        );
+                    }
+                    $hostIDs = $eligible;
+                }
+                // $targets is never empty here: it is refused above.
+                $hostCount = count($hostIDs);
+                $batchFields = [
+                    'name',
+                    'createdBy',
+                    'hostID',
+                    'stateID',
+                    'typeID',
+                    'wol'
+                ];
+                $batchTask = [];
+                for ($i = 0; $i < $hostCount; ++$i) {
+                    $batchTask[] = [
+                        $taskName,
+                        $username,
+                        $hostIDs[$i],
+                        self::getQueuedState(),
+                        $TaskType->id,
+                        $wol,
+                    ];
+                }
+                // One row for each host, and $hostIDs holds at least one.
+                $stat = (new TaskManager())
+                    ->insertBatch($batchFields, $batchTask);
+            }
+        }
+        if ($wol) {
+            ignore_user_abort(true);
+            set_time_limit(0);
+            $this->wakeOnLAN($targets);
+        }
+        // Batched, not one materialize() per host: queuing this group task
+        // may have just tasked 100+ hosts, and that should open one SSH
+        // session here, not one inside each iteration of the branches
+        // above. Re-derived from the database rather than tracked through
+        // the branches -- every branch above computes its own $hostIDs
+        // under a different filter (WAKE_UP tasks nothing at all, Secure
+        // Boot enrollment drops ineligible members), so asking "who among
+        // $hostids actually has a task now" is correct regardless of which
+        // branch ran, where threading a per-branch list through would not
+        // be.
+        UbootTftpSync::materializeMany(
+            Route::getIds(
+                'task',
+                [
+                    'hostID' => $hostids,
+                    'stateID' => self::fastmerge(
+                        self::getQueuedStates(),
+                        (array)self::getProgressState()
+                    ),
+                ],
+                'hostID'
+            )
+        );
+
+        $leftOutHostIDs = array_map('intval', array_keys($dropped));
+
+        return $stat;
+    }
+    /**
+     * Cancel the tasks to replace, just before the new task rows are written.
+     *
+     * Runs past every check, so a refused task cancels nothing. It re-reads
+     * the hosts' active tasks: a task to replace is canceled only while it
+     * is still QUEUED. A host whose task checked in meanwhile, or that got a
+     * new task, is dropped and its tasks are left alone (#2213).
+     *
+     * @param array $hostids        The hosts about to be tasked.
+     * @param array $typeIDs        The task type's init ids.
+     * @param array $replaceTaskIDs The task ids to replace.
+     * @param array $dropped        Set to hostID => true for each host dropped.
+     *
+     * @throws \Exception When no host is left.
+     *
+     * @return array The hosts still to task.
+     */
+    private function _cancelReplaced($hostids, $typeIDs, array $replaceTaskIDs, &$dropped)
+    {
+        if (count($replaceTaskIDs) < 1) {
+            return $hostids;
+        }
+        $queued = (int)self::getQueuedState();
+        $active = Route::getIds(
+            'task',
+            self::activeTaskFilter($hostids, $typeIDs),
+            ['id', 'hostID', 'stateID']
+        );
+        foreach ($active as $task) {
+            $cancelable = in_array((int)$task['id'], $replaceTaskIDs, true)
+                && (int)$task['stateID'] === $queued;
+            if (!$cancelable) {
+                $dropped[(int)$task['hostID']] = true;
+            }
+        }
+        $cancelIDs = [];
+        foreach ($active as $task) {
+            if (!isset($dropped[(int)$task['hostID']])) {
+                $cancelIDs[] = (int)$task['id'];
+            }
+        }
+        $hostids = array_diff($hostids, array_keys($dropped));
+        if (count($hostids) < 1) {
+            throw new \Exception(_('No hosts available to task'));
+        }
+        if ($cancelIDs) {
+            (new TaskManager())->cancel($cancelIDs);
+        }
+        return $hostids;
+    }
+    /**
+     * Perform wake on lan to the group's member hosts the user can reach
+     * (#2384).
+     *
+     * @param array|null $hostIDs The hosts to wake, when the caller already
+     *                            resolved them with targetHostIDs(). Null
+     *                            resolves them here.
+     *
+     * @return void
+     */
+    public function wakeOnLAN($hostIDs = null)
+    {
+        $hostIDs = null === $hostIDs
+            ? $this->targetHostIDs()
+            : array_values((array)$hostIDs);
+        // An empty hostID filter would match every MAC.
+        if (count($hostIDs) < 1) {
+            return;
+        }
+        $find = [
+            'hostID' => $hostIDs,
+            'pending' => [0, '']
+        ];
+        $hostMACs = Route::getIds(
+            'macaddressassociation',
+            $find,
+            'mac'
+        );
+        $hostMACs = self::parseMacList($hostMACs);
+        if (count($hostMACs ?: []) > 0) {
+            $macStr = implode(
+                '|',
+                $hostMACs
+            );
+            self::wakeUp($hostMACs);
+        }
+        // Design 0011, additional to the fan-out above. Per host rather
+        // than per MAC, because a relay request names the machine being
+        // woken so its result has a row to land on -- and because the
+        // neighbor that can reach one host on a link is not necessarily
+        // the one that can reach another.
+        foreach ($hostIDs as $hostID) {
+            WakeRelay::request(new Host($hostID), 'group wake');
+        }
+    }
+    /**
+     * Create snapin tasks for hosts.
+     *
+     * @param mixed $now            the current time
+     * @param int   $snapin         the snapin to task (all is -1)
+     * @param bool  $abortOnFailure abort the remaining snapins on failure
+     * @param array $hostIDs        the hosts to task: those the caller tasks,
+     *                              drawn from targetHostIDs() (#2384). Never
+     *                              get('hosts'), which is not site-scoped.
+     *
+     * @return array
+     */
+    private function _createSnapinTasking(
+        $now,
+        $snapin,
+        $abortOnFailure,
+        array $hostIDs
+    ) {
+        if ($snapin === false) {
+            return;
+        }
+        $hostIDs = array_values($hostIDs);
+        $snapins = [];
+        $snapinJobs = [];
+        // ADR 0038 decision 4: the "all snapins" list is RESOLVED here, at
+        // task creation, and what it resolves to is written onto the task.
+        // `snapinTasks` is already the snapshot -- it carries the snapin and
+        // its sequence per row -- so nothing about the task side changes.
+        // What changed is only where the list comes from: the host's own
+        // associations plus whatever its groups GRANT, in the one order
+        // Resolver promises. A group edited while a task is in flight does
+        // not change that task; re-tasking is the only way to pick a change
+        // up.
+        //
+        // Still one pass over the whole membership, which is not incidental.
+        // GH-707 was this exact code querying snapinAssoc once per member
+        // host inside the loop below -- a thousand round trips for a
+        // thousand-host group -- and a resolver taking one host at a time
+        // would have reintroduced it here first. That is why resolveSnapins()
+        // takes a set.
+        $assocByHost = [];
+        if ($snapin == -1) {
+            $assocByHost = Resolver::resolveSnapins($hostIDs);
+        }
+        foreach ($hostIDs as $hostID) {
+            if ($snapin == -1) {
+                $assoc_snapins = $assocByHost[$hostID] ?? [];
+                if (count($assoc_snapins ?: []) < 1) {
+                    continue;
+                }
+                $snapins[$hostID] = $assoc_snapins;
+            } else {
+                $snapins[$hostID] = [$snapin];
+            }
+            // Drop 0/blank snapin ids (legacy snapinAssoc rows predating the
+            // save() guard) so they never become phantom "null" snapintasks.
+            // Must unset the whole host entry when nothing survives: the
+            // insert loop below zips array_keys($snapins) against $snapinJobs
+            // by index, so a lingering empty key would misalign job -> tasks.
+            $snapins[$hostID] = self::positiveIntIds($snapins[$hostID]);
+            if (count($snapins[$hostID] ?: []) < 1) {
+                unset($snapins[$hostID]);
+                continue;
+            }
+            $snapinJobs[] = [
+                $hostID,
+                self::getQueuedState(),
+                (int)(bool)$abortOnFailure,
+                $now->format('Y-m-d H:i:s')
+            ];
+        }
+        if (count($snapinJobs ?: []) > 0) {
+            list(
+                $first_id,
+                $affected_rows
+            ) = (new SnapinJobManager())
+            ->insertBatch(
+                [
+                    'hostID',
+                    'stateID',
+                    'abortOnFail',
+                    'createdTime',
+                ],
+                $snapinJobs
+            );
+            $ids = range($first_id, $first_id + $affected_rows - 1);
+            $snapinTasks = [];
+            foreach (array_keys($snapins) as $i => $hostID) {
+                // Only insert against a job id we actually got back.
+                //
+                // $ids is positional over the batch, so if insertBatch
+                // returned fewer rows than there are hosts, $ids[$i] is simply
+                // absent and the task lands with a jobID of 0 -- and range()
+                // makes that worse, because range(0, -1) counts DOWN and hands
+                // back [0, -1]. A task is only reachable through its job, so
+                // such a row can never be shown, run or canceled; it just
+                // sits there, and until #895 it took the snapin task list down
+                // with it. One jobID-0 row on the 1.6 lab box is what put us
+                // onto this.
+                //
+                // Mirrors the positiveIntIds() guard the snapin id already
+                // gets a few lines up in Host::_createSnapinTasking().
+                $jobID = isset($ids[$i]) ? (int)$ids[$i] : 0;
+                if ($jobID < 1) {
+                    self::info(
+                        sprintf(
+                            'Skipping snapin tasking for host %s: no snapin '
+                            . 'job id was returned for it.',
+                            $hostID
+                        )
+                    );
+                    continue;
+                }
+                $snapinCount = count($snapins[$hostID] ?: []);
+                for ($j = 0; $j < $snapinCount; ++$j) {
+                    $snapinTasks[] = [
+                        $jobID,
+                        self::getQueuedState(),
+                        $snapins[$hostID][$j],
+                        $j + 1,
+                    ];
+                }
+            }
+            if (count($snapinTasks ?: []) > 0) {
+                (new SnapinTaskManager())
+                    ->insertBatch(
+                        [
+                            'jobID',
+                            'stateID',
+                            'snapinID',
+                            'sequence',
+                        ],
+                        $snapinTasks
+                    );
+            }
+        }
+
+        return $hostIDs;
+    }
+    /**
+     * Sets all hosts AD information.
+     *
+     * @param int    $useAD  tells whether to enable/disable AD
+     * @param string $domain the domain to associate
+     * @param string $ou     the ou to associate
+     * @param string $user   the user to join domain with
+     * @param string $pass   the user password for domain join
+     *
+     * @return object
+     */
+    public function setAD(
+        $adstate,
+        $domain,
+        $ou,
+        $user,
+        $pass
+    ) {
+        // No-clobber: only push fields the admin actually set. Text fields are
+        // already resolved by the caller (null = leave host alone, '' = clear,
+        // value = set). useAD is tri-state: '' = no change, '1'/'0' = force.
+        $update = [];
+        if ($adstate === '1' || $adstate === '0') {
+            $update['useAD'] = (int)$adstate;
+        }
+        if ($domain !== null) {
+            $update['ADDomain'] = $domain;
+        }
+        if ($ou !== null) {
+            $update['ADOU'] = $ou;
+        }
+        if ($user !== null) {
+            $update['ADUser'] = $user;
+        }
+        if ($pass !== null) {
+            $update['ADPass'] = $pass;
+        }
+        // Only the members the user can reach (#2384). An empty id filter
+        // would match every host, so no target means no write.
+        $targets = $this->targetHostIDs();
+        if (count($update) > 0 && count($targets) > 0) {
+            (new HostManager())
+                ->update(
+                    ['id' => $targets],
+                    '',
+                    $update
+                );
+        }
+
+        return $this;
+    }
+    /**
+     * Checks all hosts have the same image associated.
+     *
+     * @return bool
+     */
+    public function doMembersHaveUniformImages()
+    {
+        $test = (new HostManager())
+            ->distinct(
+                'imageID',
+                ['id' => $this->get('hosts')]
+            );
+
+        return $test == 1;
+    }
+    /**
+     * Loads hosts in this group.
+     *
+     * A group with no id has no associations to load, and asking anyway is
+     * two pointless queries whose filters are both the empty-value shape
+     * that means "no filter" somewhere else in this codebase: `gmGroupID =
+     * ''` against groupMembers, then a COUNT of hosts filtered by an empty
+     * id list. Neither is currently wrong, and neither is worth relying on.
+     *
+     * Not a hypothetical. HostManagement::deployMulti() drives a Group that
+     * is deliberately never saved -- it is the carrier for an ad-hoc host
+     * selection, so that one multicast session covers the whole selection
+     * the way it does for a real group -- and set('hosts', ...) reaches
+     * here before the ids it is about to write land.
+     *
+     * @return void
+     */
+    protected function loadHosts()
+    {
+        if (!$this->get('id')) {
+            $this->set('hosts', []);
+
+            return;
+        }
+        $this->_loadHostIds(
+            'groupassociation',
+            ['groupID' => $this->get('id')],
+            'hostID'
+        );
+        $this->getHostCount();
+    }
+}

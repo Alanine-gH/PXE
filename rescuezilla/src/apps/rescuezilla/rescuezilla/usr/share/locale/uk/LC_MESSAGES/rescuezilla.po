@@ -1,0 +1,970 @@
+# Artem <KovalevArtem.ru@gmail.com>, 2021.
+# yesinmsg <yesinmsg@gmail.com>, 2021.
+# Shasheen Ediriweera <shasheene@gmail.com>, 2021.
+# prolinux ukraine <prolinux@ukr.net>, 2021.
+# Andrij Mizyk <andmzk@proton.me>, 2022.
+# moudrick <moudrick@gmail.com>, 2023.
+# "myroslav.m201461e65a7244654b72" <myroslav.m2014@gmail.com>, 2025.
+# OL <pokemonchyk@gmail.com>, 2025.
+msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE VERSION\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2021-03-02 00:00+0000\n"
+"PO-Revision-Date: 2025-12-31 17:01+0000\n"
+"Last-Translator: OL <pokemonchyk@gmail.com>\n"
+"Language-Team: Ukrainian <https://hosted.weblate.org/projects/rescuezilla/"
+"rescuezilla/uk/>\n"
+"Language: uk\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && "
+"n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+"X-Generator: Weblate 5.15.1\n"
+
+msgid "Welcome"
+msgstr "Ласкаво просимо"
+
+msgid "Select an Option"
+msgstr "Оберіть дію"
+
+msgid "Easily create a backup image of your computer, or completely restore from one.  Click an option to begin:"
+msgstr ""
+"Легко створюйте резервний образ вашої системи або повністю відновлюйте з "
+"нього.  Оберіть з чого почати:"
+
+msgid "Backup"
+msgstr "Резервна копія"
+
+msgid "Restore"
+msgstr "Відновлення"
+
+msgid "Verify Image"
+msgstr "Перевірити образ"
+
+msgid "Need help? Start by checking the Rescuezilla frequently asked questions, then proceed to the Rescuezilla forum."
+msgstr ""
+"Потрібна допомога? Почніть з перегляду найпоширеніших запитань Rescuezilla, "
+"а потім перейдіть на форум Rescuezilla."
+
+msgid "Consider contributing $1/month on the crowdfunding website Patreon so Rescuezilla can continue to be developed."
+msgstr ""
+"Подумайте, щоб робити внески в розмірі 1$/місяць на платформі краудфандингу "
+"Patreon, щоб Rescuezilla могла розвиватися далі."
+
+msgid "Back"
+msgstr "Назад"
+
+msgid "Next >"
+msgstr "Далі >"
+
+msgid "Please wait…"
+msgstr "Почекайте…"
+
+msgid "Identifying disk drives…"
+msgstr "Визначення дискових пристроїв…"
+
+#, python-brace-format
+msgid "Unmounting: {path}"
+msgstr "Відмонтування: {path}"
+
+#, python-brace-format
+msgid "Unable to unmount {path}"
+msgstr "Неможливо відмонтувати {path}"
+
+#, python-brace-format
+msgid "Running: {app}"
+msgstr "Запущено: {app}"
+
+#, python-brace-format
+msgid "Running {app} on {device}"
+msgstr "Запущено {app} на {device}"
+
+msgid "Failed to run command: "
+msgstr "Не вдалося запустити команду: "
+
+msgid "Error querying drives: "
+msgstr "Помилка запиту накопичувачів: "
+
+msgid "Clone"
+msgstr "Клонувати"
+
+msgid "Step 1: Understanding Cloning"
+msgstr "Крок 1: Зрозуміти клонування"
+
+msgid "Please understand how \"cloning\" differs from \"imaging\"."
+msgstr ""
+"Будь ласка, зрозумійте як «клонування» відрізняється від «створення образу»."
+
+msgid "This mode is for \"disk cloning\". Cloning means copying one drive and directly overwriting another drive. This is a direct one-step operation with no temporary storage required.\n"
+"\n"
+"Cloning is different to \"disk imaging\". Imaging means copying everything from one drive into very large files stored inside a folder on an external drive. Multiple images can be saved on the same external drive. These images can be restored back to the original disk, or to additional disks. In other words, for \"imaging\" the backup operation copies your drive to <i>files</i> that need to be stored on a drive at least temporarily before it can be restored.\n"
+"\n"
+""
+"To use the \"imaging\" wizards, click <b>Back</b> and select <b>Backup</b> or <b>Restore</b>."
+msgstr ""
+"Цей режим для «клонування дисків». Клонування означає копіювання одного "
+"приводу і пряме перезаписування іншого приводу. Це пряма однокрокова "
+"операція без необхідності тимчасового зберігання.\n"
+"\n"
+"Клонування відрізняється від «створення образу диска». Створення образу "
+"означає копіювання всього з одного приводу в дуже великі файли, що "
+"зберігаються в теці на зовнішньому приводі. На одному зовнішньому приводі "
+"можуть зберігатися кілька образів. Ці образи можна відновити назад на "
+"оригінальний диск або на додаткові диски. Іншими словами для «створення "
+"образу» операція резервного копіювання копіює привід у <i>файли</i>, які "
+"потрібно хоча б тимчасово зберігати на приводі, перед тим, як їх "
+"відновлювати.\n"
+"\n"
+"Для використання майстра зі «створення образу», натисніть <b>Назад</b> і "
+"виберіть <b>Резервна копія</b> або <b>Відновити</b>."
+
+msgid "To begin the \"cloning\" wizard, click <b>Next</b>"
+msgstr "Щоб розпочати майстер «клонування», клацніть <b>Далі</b>"
+
+msgid "Step 2: Select Source Drive"
+msgstr "Крок 2: Виберіть привід джерела"
+
+msgid "Select the <b>source drive</b> to clone."
+msgstr "Виберіть <b>привід джерела</b> для клонування."
+
+msgid "Select the <b>destination drive</b> to overwrite."
+msgstr "Виберіть <b>цільовий привід</b> для перезапису."
+
+msgid "Step 4: Select Partitions to Clone"
+msgstr "Крок 4: Виберіть розділи для клонування"
+
+msgid "Select which partitions from the source drive to clone, and whether to overwrite the partition table. <b>Leave everything selected to completely clone the source drive to the destination drive.</b>"
+msgstr ""
+"Виберіть розділи, які потрібно клонувати з вихідного приводу і чи потрібно "
+"перезаписувати таблицю розділів. <b>Залиште все вибраним, щоб повністю "
+"клонувати вихідний привід у цільовий привід.</b>"
+
+msgid "Step 5: Confirm Cloning Configuration"
+msgstr "Крок 5: Підтвердити налаштування клонування"
+
+msgid "Confirm the following cloning configuration."
+msgstr "Підтвердьте наступні налаштування клонування."
+
+msgid "Cloning the following partitions"
+msgstr "Клонування наступних розділів"
+
+msgid "To start cloning, click <b>Next</b>."
+msgstr "Щоб розпочати клонування натисніть <b>Далі</b>."
+
+#, python-brace-format
+msgid "Are you sure you want to clone the drive to {destination_drive}? Doing so will permanently overwrite data on this drive!"
+msgstr ""
+"Ви впевнені, що хочете клонувати привід у {destination_drive}? Це остаточно "
+"перезапише дані на цьому приводі!"
+
+msgid "Step 6: Cloning Disk"
+msgstr "Крок 6: Клонування диска"
+
+msgid "Cloning the drive you selected.  This may take an hour or more depending on the speed of your computer and the amount of data."
+msgstr ""
+"Клонування вибраного приводу.  Це може тривати годину або більше, в "
+"залежності від швидкості Вашого компʼютера і кількості даних."
+
+msgid "Summary of Clone"
+msgstr "Підсумки клонування"
+
+msgid "Clone Summary"
+msgstr "Підсумки клонування"
+
+msgid "Confirm the clone summary."
+msgstr "Підтвердьте підсумки клонування."
+
+msgid "Unable to shutdown Image Explorer"
+msgstr "Неможливо вимкнути Оглядач образів"
+
+msgid "Step 1: Select Drive To Backup"
+msgstr "Крок 1: Виберіть привід для резервного копіювання"
+
+msgid "Select the <b>source drive</b> that you would like to create a backup image from."
+msgstr ""
+"Виберіть <b>джерельний привід</b>, з якого Ви хочете створити резервний "
+"образ."
+
+msgid "Drive"
+msgstr "Привід"
+
+msgid "Capacity"
+msgstr "Місткість"
+
+msgid "Drive Model"
+msgstr "Модель приводу"
+
+msgid "Serial Number"
+msgstr "Серійний номер"
+
+msgid "Partitions"
+msgstr "Розділи"
+
+msgid "Show hidden devices (for advanced users)"
+msgstr "Показати приховані пристрої (для досвідчених користувачів)"
+
+msgid "Step 2: Select Partitions to Save"
+msgstr "Крок 2: Вибрати розділи для збереження"
+
+msgid "Select which partitions to create a backup of. <b>Leave all partitions selected if you are unsure.</b>"
+msgstr ""
+"Виберіть розділи для створення резервної копії. <b>Залиште всі розділи "
+"вибраними, якщо не впевнені.</b>"
+
+msgid "Save"
+msgstr "Зберегти"
+
+msgid "Description"
+msgstr "Опис"
+
+#, python-brace-format
+msgid "Drive {drive_number}"
+msgstr "Привід {drive_number}"
+
+#, python-brace-format
+msgid "Partition {partition_number}"
+msgstr "Розділ {partition_number}"
+
+msgid "Step 3: Select Destination Drive"
+msgstr "Крок 3: Виберіть цільовий привід"
+
+msgid "Click on the box below to select the source drive that you would like to create a backup image from."
+msgstr ""
+"Натисніть на поле нижче, щоб вибрати вхідний диск, з якого ви хотіли б "
+"створити бекап."
+
+msgid "Connected directly to my computer"
+msgstr "Підʼєднано безпосередньо до мого компʼютера"
+
+msgid "Shared over a network"
+msgstr "Поширити через мережу"
+
+msgid "Where would you like to save the image?"
+msgstr "Де бажаєте зберегти образ?"
+
+msgid "Windows shared folder (SMB/CIFS, Samba)"
+msgstr "Спільна тека Windows (SMB/CIFS, Samba)"
+
+msgid "Search network"
+msgstr "Пошук мережі"
+
+msgid "Server"
+msgstr "Сервер"
+
+msgid "Share location (UNC path)"
+msgstr "Поширити розташування (UNC шлях)"
+
+msgid "Username"
+msgstr "Імʼя користувача"
+
+msgid "Password"
+msgstr "Пароль"
+
+msgid "Domain"
+msgstr "Домен"
+
+msgid "Version"
+msgstr "Версія"
+
+msgid "default (Negotiate highest SMB2+ supported by client and server)"
+msgstr ""
+"типове (Використовувати найвищий SMB2+ підтримувального клієнтом та сервером)"
+
+msgid "1.0 (The classic CIFS/SMBv1 protocol)"
+msgstr "1.0 (Класичний протокол CIFS/SMBv1)"
+
+msgid "2.0 (Introduced in Vista SP1, Windows Server 2008)"
+msgstr "2.0 (Введений в Windows Vista SP1, Windows Server 2008)"
+
+msgid "2.1 (Introduced in Windows 7, Windows Server 2008R2)"
+msgstr "2.1 (Введений в Windows 7, Windows Server 2008 R2)"
+
+msgid "3 (The SMBv3.0 protocol version and above)"
+msgstr "3 (Версія протоколу SMBv3.0 та вище)"
+
+msgid "3.0 (Introduced in Windows 8, Windows Server 2012)"
+msgstr "3.0 (Введений в Windows 8, Windows Server 2012)"
+
+msgid "3.0.2 (Introduced in Windows 8.1, Windows Server 2012R2)"
+msgstr "3.0.2 (Введений в Windows 8.1, Windows Server 2012 R2)"
+
+msgid "3.1.1 (Introduced in Windows 10, Windows Server 2016)"
+msgstr "3.1.1 (Введений в Windows 10, Windows Server 2016)"
+
+msgid "Unspecified (Tries NFS v4.2 first, then negotiates with server down until finds a supported version)"
+msgstr ""
+"Не вказаний (Спробує спочатку NFS v4.2, потім переговорює з сервером поки не "
+"знайде підтримувальну версію)"
+
+msgid "NFSv3"
+msgstr "NFS версія 3"
+
+msgid "NFSv4"
+msgstr "NFS версія 4"
+
+msgid "Remote path"
+msgstr "Віддалений шлях"
+
+msgid "Exported path"
+msgstr "Шлях експортування"
+
+msgid "Identity File"
+msgstr "Файл ідентичності"
+
+msgid "Port"
+msgstr "Порт"
+
+msgid "Select network-shared storage location:"
+msgstr "Виберіть розташування спільного мережевого сховища:"
+
+msgid "Select the partition where the image files will be saved to"
+msgstr "Виберіть розділ, в який буде збережено файли образів"
+
+msgid "Partition"
+msgstr "Розділ"
+
+msgid "Mounting…"
+msgstr "Монтування…"
+
+msgid "Close this popup to cancel the mount operation."
+msgstr "Закрити меню, щоб скасувати операцію монтування."
+
+msgid "Please ensure the username, password and other fields provided are correct, and try again."
+msgstr ""
+"Будь ласка, перевірте чи правильні імʼя користувача, пароль та інші поля і "
+"спробуйте ще раз."
+
+msgid "Must provide either password or SSH identity file."
+msgstr "Повинен надати пароль або файл ідентичності SSH."
+
+msgid "Scanning folder for backup images…"
+msgstr "Сканування теки на наявність образів резервних копій…"
+
+#, python-brace-format
+msgid "({timeout_seconds} second timeout)"
+msgstr "({timeout_seconds} секунд очікування)"
+
+msgid "Close this popup to cancel scanning the selected folder and subfolders."
+msgstr "Закрийте це меню, щоб скасувати сканування вибраних тека і підтек."
+
+#, python-brace-format
+msgid "Scanning: {filename}"
+msgstr "Сканування: {filename}"
+
+msgid "Error processing the following images:"
+msgstr "Помилка обробки наступних образів:"
+
+msgid "Unable to fully process the image associated with the following partitions:"
+msgstr ""
+"Неможливо повністю обробити розділ, що асоціюється з наступними розділами:"
+
+msgid "Unable to fully process the following image:"
+msgstr "Неможливо повністю обробити наступний образ:"
+
+msgid "Cannot find partition's associated partclone image"
+msgstr "Не знайдено образу пов'язаного диска partclone"
+
+msgid "This can happen when loading images which Clonezilla was unable to completely backup."
+msgstr ""
+"Це може статися коли завантажується образ, який Clonezilla не зміг повністю "
+"зробити бекап."
+
+msgid "Note: This image format cannot distinguish between failed partclone backup and a user who chose not to backup a partition."
+msgstr ""
+"Примітка: Цей формат образу не можна відрізнити між бекапом partclone, та "
+"користувачем, який вибрав не робити бекап розділу."
+
+msgid "Any other filesystems within the image should be restorable as normal."
+msgstr ""
+"Будь які інші файлові системи в образі повинні відновлюватись як зазвичай."
+
+msgid "Needs decryption"
+msgstr "Потребує розшифровування"
+
+msgid "Unknown filesystem"
+msgstr "Невідома файлова система"
+
+#, python-brace-format
+msgid "The backup's extended partition information is empty. If the backup contains an extended partition this will not restore correctly. All data is still fully recoverable but manual intervention is required to fully restore data within the extended partition. Please consult {url} for information and assistance."
+msgstr ""
+"Інформація розширеного розділу бекапу порожня. Якщо бекап містить розширений "
+"розділ, це не відновиться коректно. Всі данні досі повністю відновлювана, "
+"але потрібне ручне втручання для повного відновлення данних на розширеному "
+"розділі. Будь ласка, зверніться до {url} для інформації та допомоги."
+
+msgid "The backup's bootloader data is shorter than expected. If the backup contained certain bootloaders like GRUB, during a restore operation Rescuezilla will try and re-install the bootloader."
+msgstr ""
+"Дані завантажувача коротші, ніж очікувалось. Якщо бекап містив деякі "
+"завантажувачі, такі як GRUB, під час операції відновлення Rescuezilla "
+"спробує перевстановити завантажувач."
+
+msgid "Step 4: Select Destination Folder"
+msgstr "Крок 4: Виберіть цільову теку"
+
+msgid "Click <b>Browse</b> to select the folder on the destination drive where your new backup image will be saved.\n"
+"\n"
+"The folder a backup is saved in is usually a description of the computer, e.g. <b>office1</b> or <b>zack-laptop</b>."
+msgstr ""
+"Натисніть <b>Огляд</b> для вибору теки на диску призначення, там де Ваш "
+"новий образ бекапу буде зберігатися\n"
+"\n"
+"Тека бекапу зазвичай збережена в описі комп'ютера, наприклад <b>офіс1</b> "
+"або <b>zack-laptop</b>."
+
+#, python-brace-format
+msgid "You must select a folder inside {location}"
+msgstr "Ви повинні вибрати теку в {location}"
+
+msgid "Please select a different folder."
+msgstr "Будь ласка, виберіть іншу теку."
+
+msgid "The table below lists the backup images that are already in this folder (if any)."
+msgstr ""
+"В таблиці нижче перераховані образи бекапу, які вже є в цій теці (якщо є)."
+
+msgid "Browse…"
+msgstr "Огляд…"
+
+msgid "Filename"
+msgstr "Назва файлу"
+
+msgid "Size"
+msgstr "Розмір"
+
+msgid "Last modified"
+msgstr "Востаннє змінено"
+
+msgid "When you are happy with the destination folder, click <b>Next</b>."
+msgstr "Коли ви задоволені з текою призначення, натискайте <b>Далі</b>."
+
+msgid "Step 5: Name Your Backup"
+msgstr "Крок 5: Назвіть Вашу резервну копію"
+
+msgid "Provide a unique name for this backup image, such as the date.  Today's date is automatically entered for you below.\n"
+"\n"
+"You may only use letters, numbers, and dashes in your backup name."
+msgstr ""
+"Вкажіть унікальне ім'я для цього образу бекапу, наприклад як дату.  "
+"Сьогоднішню дату введено автоматично для Вас нижче.\n"
+"\n"
+"Ви повинні використовувати тільки літери, цифри та тире в Вашому імені "
+"бекапу."
+
+msgid "Optional: Provide a short description."
+msgstr "Необовʼязково: Надайте короткий опис."
+
+msgid "Step 6: Customize Compression Settings"
+msgstr "Крок 6: Пристосувати налаштування стиснення"
+
+msgid "Customize image compression settings. <b>Don't make any changes if you are unsure.</b>"
+msgstr ""
+"Налаштуйте параметри стиснення образу. <b>Не робіть ніяких змін якщо ви не "
+"впевнені.</b>"
+
+msgid "Compression format: "
+msgstr "Формат стиснення: "
+
+msgid "gzip"
+msgstr "gzip"
+
+msgid "default"
+msgstr "типово"
+
+msgid "zstandard"
+msgstr "zstandard"
+
+msgid "Uncompressed (Suitable for use with Image Explorer)"
+msgstr "Не стиснутий (Придатний для використання з Переглядачем Зображень)"
+
+msgid "Compression level: "
+msgstr "Рівень стиснення: "
+
+msgid "Fastest"
+msgstr "Швидкий"
+
+msgid "Best"
+msgstr "Найкращий"
+
+msgid "When you are happy with the compression settings, click <b>Next</b>."
+msgstr "Якщо Ви задоволені налаштуванням стиснення натисніть <b>Далі</b>."
+
+msgid "Step 7: Confirm Backup Configuration"
+msgstr "Крок 7: Підтвердьте налаштування резервної копії"
+
+msgid "Source drive"
+msgstr "Вихідний привід"
+
+msgid "Backing up the following partition(s)"
+msgstr "Резервне копіювання наступних розділів"
+
+#, python-brace-format
+msgid "The backup image will be written into folder {dest_dir} on {description}"
+msgstr "Образ резервної копії буде записано в теку {dest_dir} на {description}"
+
+msgid "Confirm the following backup configuration."
+msgstr "Підтвердьте наступне налаштування резервної копії."
+
+msgid "On successful completion of the task, perform the following action: "
+msgstr "На успішному закінченні цієї дії, виконати наступну дію: "
+
+msgid "Do nothing"
+msgstr "Нічого не робити"
+
+msgid "Shutdown"
+msgstr "Вимкнути"
+
+msgid "Reboot"
+msgstr "Перезавантажити"
+
+msgid "Rescue: Ignore filesystem inconsistencies and bad sectors"
+msgstr "Порятунок: Ігнорувати несумісності файлових систем та поганих блоків"
+
+msgid "<b>Enabling \"Rescue\" may suppress important errors. Use with caution.</b>"
+msgstr ""
+"<b>Ввімкнення \"Порятунку\" можуть замовчувати про важливі помилки. "
+"Використовуйте з обережністю.</b>"
+
+msgid "To start the backup, click <b>Next</b>."
+msgstr "Щоб розпочати резервне копіювання натисніть <b>Далі</b>."
+
+msgid "Step 8: Creating Backup Image"
+msgstr "Крок 8: Створення образу резервної копії"
+
+msgid "Backing up your system to the location you selected.  This may take an hour or more depending on the speed of your computer and the amount of data."
+msgstr ""
+"Робимо бекап Вашої системи до розташування, яке Ви вказали.  Це може зайняти "
+"годину або більше, в залежності швидкості Вашого комп'ютера та обсягу данних."
+
+#, python-brace-format
+msgid "Saving: {file}"
+msgstr "Зберігання: {file}"
+
+#, python-brace-format
+msgid "Backup {partition_name} containing filesystem {filesystem} to {destination}"
+msgstr ""
+"Бекап {partition_name} містить файлову систему {filesystem} до {destination}"
+
+msgid "Summary of Backup"
+msgstr "Підсумки резервного копіювання"
+
+msgid "Confirm the backup summary."
+msgstr "Перевірте підсумки резервного копіювання."
+
+msgid "Backup Summary"
+msgstr "Зведення бекапу"
+
+msgid "An operation is in progress. Do you wish to cancel?"
+msgstr "Операція виконується. Бажаєте скасувати?"
+
+msgid "Operation cancelled by user."
+msgstr "Операцію скасовано користувачем."
+
+msgid "Rescue option is enabled."
+msgstr "Параметр відновлення дозволено."
+
+msgid "Error creating backup: "
+msgstr "Помилка створення резервної копії: "
+
+msgid "Failed to write destination file. Please confirm it is valid to create the provided file path, and try again."
+msgstr ""
+"Не вдалося записати файл призначення. Будь ласка, впевніться що це правильно "
+"створити вказаний шлях, та спробуйте знову."
+
+#, python-brace-format
+msgid "Successful backup of swap partition {partition_name}"
+msgstr "Успішний бекап розділу swap {partition_name}"
+
+#, python-brace-format
+msgid "<b>Failed to backup partition</b> {partition_name}"
+msgstr "<b>Не вдалося створити резервну копію розділу</b> {partition_name}"
+
+#, python-brace-format
+msgid "Successful backup of partition {partition_name}"
+msgstr "Успішно створено резервну копію розділу {partition_name}"
+
+msgid "Backup saved successfully."
+msgstr "Резервну копію успішно збережено."
+
+msgid "Backup succeeded with some errors:"
+msgstr "Резервне копіювання виконано з деякими помилками:"
+
+msgid "Backup operation failed:"
+msgstr "Невдала операція резервного копіювання:"
+
+msgid "User requested operation to stop."
+msgstr "Користувач запитав операцію на завершення."
+
+#, python-brace-format
+msgid "Operation took {num_minutes} minutes."
+msgstr "Операція зайняла {num_minutes} хвилин."
+
+msgid "To start a new session, click <b>Next</b>"
+msgstr "Щоб розпочати новий сеанс натисніть <b>Далі</b>"
+
+msgid "Step 1: Select Image Location"
+msgstr "Крок 1: Виберіть розташування образу"
+
+msgid "Where are the image files stored?"
+msgstr "Де зберігати файли образів?"
+
+msgid "Select the partition which contains the image files:"
+msgstr "Виберіть розділ, який містить файли образів:"
+
+msgid "Step 2: Select Backup Image"
+msgstr "Крок 2: Виберіть образ резервної копії"
+
+msgid "Click <b>Browse</b> to select the folder containing image files."
+msgstr "Натисніть <b>Оглянути</b>, щоб вибрати теку, яка містить файли образів."
+
+msgid "Select the image file to restore."
+msgstr "Виберіть файл образу для відновлення."
+
+msgid "Step 3: Select Drive To Restore"
+msgstr "Крок 3: Виберіть привід для відновлення"
+
+msgid "Select the destination drive to restore with the selected image."
+msgstr "Виберіть цільовий привід для відновлення вибраного образу."
+
+msgid "Step 4: Select Partitions to Restore"
+msgstr "Крок 4: Виберіть розділи для відновлення"
+
+msgid "Select which partitions from the backup image to restore, and whether to overwrite the partition table. <b>Leave everything selected to completely restore the destination drive.</b>"
+msgstr ""
+"Виберіть, які розділи з образу бекапу відновити, та чи перезаписати таблицю "
+"розділів. <b>Залиште все вибраним, щоб повність відновити диск "
+"призначення.</b>"
+
+msgid "Selected image"
+msgstr "Вибрані образи"
+
+msgid "Destination partition"
+msgstr "Цільовий розділ"
+
+msgid "Overwrite partition table"
+msgstr "Перезаписати таблицю розділів"
+
+msgid "You will be overwriting the partition table."
+msgstr "Ви перезапишете таблицю розділів."
+
+msgid "The \"destination partition\" column has been updated using the information stored within the backup image.\n\n<b>If partitions have been resized, new partitions added, or additional operating systems installed <i>since the backup image was created</i>, then the destination drive's partition table will not match the backup image, and overwriting the destination drive's partition table will render these resized and additional partitions permanently inaccessible.</b> If you have not modified the partition table in such a way since creating this backup then overwriting the partition table is completely safe and will have no negative effects."
+msgstr ""
+"Колонка \"розділ призначення\" була оновлена з інформацією збереженій на "
+"образі резервної копії.\n"
+"\n"
+"<b>Якщо розмір розділів був змінений, нові були додані, або додаткові "
+"операційні системи були встановленні <i>з того моменту, як образ резервної "
+"копії був створений</i>, то таблиця розділів диску призначення не буде "
+"збігатися з образом резервної копії, тож перезаписання таблиці розділів "
+"диска призначення зроблять ці зменшені/збільшені та додаткові розділи "
+"недоступними.</b> Якщо ви не чіпали таблицю розділів таким методом з моменту "
+"створення цієї резервної копії, то перезаписання таблиці розділів повністю "
+"безпечне, та не буде мати ніяких негативних ефектів."
+
+msgid "You will <b>not</b> be overwriting the partition table."
+msgstr "Ви <b>не</b> будете перезаписувати таблицю розділів."
+
+msgid "The source does not contain a partition table."
+msgstr "Джерело не містить таблиці розділів."
+
+msgid "The \"destination partition\" column has been updated with destination drive's existing partition table information.\n\n<b>The destination partition column can be modified as a dropdown menu. Incorrectly mapping the destination partitions may cause operating systems to no longer boot.</b> If you are unsure of the mapping, consider if it's more suitable to instead overwrite the partition table."
+msgstr ""
+"Колонка \"розділ призначення\" була оновлена з інформацією таблиці розділів "
+"диску призначення.\n"
+"\n"
+"<b>Колонка розділу призначення може бути змінена як випадне меню. "
+"Неправильний мапінг розділів призначення може призвести до проблем "
+"завантаження операційних систем.</b> Якщо ви не впевнені з мапінгом, якщо "
+"вам більше підходить, виберіть варіант перезапису таблиці розділу."
+
+msgid "No destination partition selected. Use the destination partition drop-down menu to select the destination"
+msgstr ""
+"Не вибрано розділу призначення. Використовуйте випадний список розділ "
+"призначення для вибору призначення"
+
+msgid "Not restoring this partition"
+msgstr "Розділ не відновлюється"
+
+msgid "When you are ready to continue, click <b>Next</b>."
+msgstr "Якщо Ви готові продовжити натисніть <b>Далі</b>."
+
+msgid "Scanning and unmounting any Logical Volume Manager (LVM) Logical Volumes…"
+msgstr ""
+"Сканування і відмонтування будь-яких логічних томів Керівника логічних томів "
+"(LVM)…"
+
+#, python-brace-format
+msgid "The source partition table's final partition ({source}: {source_size} bytes) must refer to a region completely within the destination disk ({destination_size} bytes)."
+msgstr ""
+"У вихідній таблиці розділів останній розділ ({source}: {source_size} байтів) "
+"має посилатися на область, повністю розташовану в межах цільового диска ("
+"{destination_size} bytes)."
+
+#, python-brace-format
+msgid "Rescuezilla cannot yet automatically shrink partitions to restore from large disks to smaller disks. The final partition currently must always completely reside within the destination disk.\n"
+"\n"
+"Currently the only way to restore to disks smaller than original is to first use GParted Partition Editor to shrink the final partition of the original disk before making a new backup image. Please read the following instructions for more information:\n"
+"\n"
+"{url}"
+msgstr ""
+"Rescuezilla не може автоматично відновити образ великих дисків на диски "
+"меншого розміру. Відновлюваний розділ має повністю вміщатися на цільовому "
+"диску.\n"
+"\n"
+"Наразі єдиним способом відновити образ на диски меншого розміру є початкове "
+"стискання розділу вихідного диску з допомогою редактора розділів GParted "
+"Partition Editor перед створенням нового образу резервної копії. Будь ласка "
+"прочитайте наступні інструкції для отримання більш детальної інформації:\n"
+"\n"
+"{url}"
+
+msgid "Step 5: Confirm Restore Configuration"
+msgstr "Крок 5: Підтвердьте налаштування відновлення"
+
+msgid "Confirm the following restore configuration."
+msgstr "Підтвердити наступні налаштування відновлення."
+
+#, python-brace-format
+msgid "Are you sure you want to restore the backup to {destination_drive}? Doing so will permanently overwrite data on this drive!"
+msgstr ""
+"Ви впевнені, що хочете відновити резервну копію у {destination_drive}? Це "
+"остаточно перезапише дані на цьому приводі!"
+
+msgid "Source image"
+msgstr "Вихідний образ"
+
+msgid "Destination drive"
+msgstr "Цільовий образ"
+
+msgid "Restoring the following partitions"
+msgstr "Відновлення наступних розділів"
+
+msgid "WILL BE OVERWRITING PARTITION TABLE"
+msgstr "ТАБЛИЦЮ РОЗДІЛІВ БУДЕ ПЕРЕЗАПИСАНО"
+
+msgid "Will <b>NOT</b> be overwriting partition table"
+msgstr "Бажаєте <b>НЕ</b> перезаписувати таблицю розділів"
+
+msgid "To start the restore, click <b>Next</b>."
+msgstr "Щоб розпочати відновлення натисніть <b>Далі</b>."
+
+msgid "Restoring From Backup"
+msgstr "Відновлення з резервної копії"
+
+msgid "Restoring your system from the image you selected.  This may take an hour or more depending on the speed of your computer and the amount of data."
+msgstr ""
+"Запущено процес відновлення вашої системи. Це може тривати годину або більше "
+"часу в залежності від швидкості вашого комп'ютера і розміру вибраного вами "
+"образа дисків."
+
+msgid "Refreshing partition table"
+msgstr "Оновлення таблиці розділів"
+
+#, python-brace-format
+msgid "Restoring {description} to {destination_partition} ({destination_description})"
+msgstr ""
+"Відновлення {description} в {destination_partition} ("
+"{destination_description})"
+
+msgid "Synchronizing disks…"
+msgstr "Синхронізування дисків…"
+
+#, python-brace-format
+msgid "Querying hard drive geometry of {device}"
+msgstr "Отримання геометрії жорсткого диску {device}"
+
+#, python-brace-format
+msgid "Probing {device} with {app}"
+msgstr "Зондування {device} з {app}"
+
+#, python-brace-format
+msgid "Growing filesystem {partition} ({filesystem}). This may take a while…"
+msgstr ""
+"Збільшення файлової системи {partition} ({filesystem}). Це може зайняти "
+"деякий час…"
+
+#, python-brace-format
+msgid "Resizing partition {partition} ({filesystem}) failed: {msg}"
+msgstr "Не вдалося змінити розмір розділу {partition} ({filesystem}): {msg}"
+
+#, python-brace-format
+msgid "Successfully adjusted NTFS filesystem geometry of {ntfs_device} using values from {geometry_source}"
+msgstr ""
+"Успішно змінено геометрії файлової NTFS {ntfs_device}, з значеннями з "
+"{geometry_source}"
+
+#, python-brace-format
+msgid "Failed to adjust NTFS filesystem geometry of {ntfs_device}"
+msgstr ""
+"Не вдалося змінити геометрії файлової системи NTFS пристрою {ntfs_device}"
+
+msgid "Removing udev MAC address records (if any)"
+msgstr "Вилучення записів адрес udev MAC (якщо якісь є)"
+
+msgid "Re-installing syslinux (if any)"
+msgstr "Перевстановлення syslinux (якщо є)"
+
+msgid "Successfully re-installed syslinux bootloader"
+msgstr "Успішно перевстановлено завантажувач syslinux"
+
+msgid "Re-installing GRUB bootloader (if any)"
+msgstr "Перевстановлення завантажувача GRUB (якщо є)"
+
+msgid "Successfully re-installed GRUB bootloader"
+msgstr "Успішно перевстановлено завантажувач GRUB"
+
+msgid "Did not update GRUB bootloader (if any)"
+msgstr "Не оновлено завантажувач GRUB (якщо є)"
+
+msgid "Updating initramfs (if any)"
+msgstr "Оновлення initramfs (якщо є)"
+
+msgid "Successfully updated initramfs"
+msgstr "Успішно оновлено initramfs"
+
+msgid "Updating EFI NVRAM…"
+msgstr "Оновлення EFI NVRAM…"
+
+msgid "Successfully updated EFI NVRAM"
+msgstr "Успішно оновлено EFI NVRAM"
+
+msgid "Error restoring image: "
+msgstr "Помилка відновлення образу: "
+
+msgid "Could not restore sfdisk partition table as file has zero length: "
+msgstr ""
+"Не можливо відновити таблицю розділ sfdisk, тому що файл має довжину нуль: "
+
+msgid "Successfully restored partition table."
+msgstr "Успішно відновлено таблицю розділів."
+
+msgid "Failed to refresh the devices' partition table. This can happen if another process is accessing the partition table."
+msgstr ""
+"Не вдалося оновити таблицю розділів пристроїв. Це може статися якщо інший "
+"процес використовує таблицю розділів."
+
+#, python-brace-format
+msgid "Unable to restore partition {destination_partition} because there is no saved image associated with: {description}."
+msgstr ""
+"Не можливо відновити розділ {destination_partition}, тому що, на ньому не "
+"має збереженого образу, асоційованим з: {description}."
+
+msgid "This may occur if Clonezilla was originally unable to backup this partition."
+msgstr "Таке може статися, якщо Clonezilla спочатку не створила розділ."
+
+#, python-brace-format
+msgid "Error restoring partition {image_key} to {destination_partition}."
+msgstr "Помилка відновлення розділу {image_key} у {destination_partition}."
+
+#, python-brace-format
+msgid "Successfully restored image partition {image} to {destination_partition}"
+msgstr "Успішно відновлено розділ образу {image} у {destination_partition}"
+
+msgid "Summary of Restore"
+msgstr "Результати відновлення"
+
+msgid "Restore Summary"
+msgstr "Результати Відновлення"
+
+msgid "Confirm the restore summary."
+msgstr "Підтвердитити результати відновлення."
+
+msgid "Backup restored successfully."
+msgstr "Резервну копію вдало відновлено."
+
+msgid "Image Explorer\n"
+"      (beta)"
+msgstr ""
+"Оглядач образів\n"
+"      (бета)"
+
+msgid "Image Explorer (beta)"
+msgstr "Оглядач образів (бета)"
+
+msgid "Select the image file to explore"
+msgstr "Виберіть файл образу для огляду"
+
+msgid "Step 3: Select Partition to Explore"
+msgstr "Крок 3: Виберіть розділ для огляду"
+
+msgid "Select the partition to access files from."
+msgstr "Виберіть розділ для доступу до файлів."
+
+msgid "Click <b>Mount</b> to mount the backup image (as read-only)."
+msgstr ""
+"Клацніть <b>Монтувати</b>, щоб змонтувати образ резервної копії (лише для "
+"читання)."
+
+msgid "Mount"
+msgstr "Монтувати"
+
+msgid "Mounting as read-only…"
+msgstr "Монтування лише для читання…"
+
+msgid "Unmount"
+msgstr "Відмонтувати"
+
+msgid "Once the partition has been mounted, click <b>Open in file manager</b> to access your files."
+msgstr ""
+"Коли розділ змонтується натисніть <b>Відкрити у файловому керівнику</b>, щоб "
+"отримати доступ до файлів."
+
+msgid "Open in file manager"
+msgstr "Відкрити у файловому керівнику"
+
+msgid "Verify"
+msgstr "Перевірити"
+
+msgid "Select one or more images to verify."
+msgstr "Виберіть один або більше образів для перевірки."
+
+msgid "To begin verification, click <b>Next</b>."
+msgstr "Щоб розпочати перевірку натисніть <b>Далі</b>."
+
+msgid "Verifying Image"
+msgstr "Перевірка образа"
+
+msgid "Verifying the selected image(s)."
+msgstr "Перевірка вибраних розділів."
+
+#, python-brace-format
+msgid "Verifying {image_name}"
+msgstr "Перевірка {image_name}"
+
+msgid "Summary of Verification"
+msgstr "Підсумки перевірки"
+
+msgid "Confirm the verification summary."
+msgstr "Підтвердіть підсумок перевірки."
+
+msgid "Verification Summary"
+msgstr "Підсумок перевірки"
+
+msgid "To verify another image, click <b>Back</b>."
+msgstr "Щоб перевірити інший образ натисніть <b>Назад</b>."
+
+msgid "✔"
+msgstr "✔"
+
+msgid "❌"
+msgstr "❌"
+
+msgid "MBR backup appears correct."
+msgstr "Резервна копія MBR виглядає коректно."
+
+msgid "No partition table found."
+msgstr "Не знайдено таблиці розділів."
+
+msgid "Sfdisk partition table file is empty or missing."
+msgstr "Файл таблиці розділів sfdisk порожній або пошкоджений."
+
+msgid "Sfdisk partition table file is present."
+msgstr "Файл таблиці розділів sfdisk наявний."
+
+msgid "Unable to verify."
+msgstr "Неможливо перевірити."
+
+#, python-brace-format
+msgid "{partition}: filesystem image successfully verified."
+msgstr "{partition}: образ файлової системи успішно перевірено."

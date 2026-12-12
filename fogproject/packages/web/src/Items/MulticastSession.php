@@ -1,0 +1,1398 @@
+<?php
+/**
+ * Handles the session in db.
+ *
+ * PHP version 7.4+
+ *
+ * @category MulticastSession
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\Items;
+
+use FOG\Auth\Authorization;
+use FOG\Base\FOGController;
+use FOG\Boot\UbootTftpSync;
+use FOG\Managers\MulticastSessionAssociationManager;
+use FOG\Managers\MulticastSessionManager;
+use FOG\Managers\TaskManager;
+use FOG\Router\HTTPResponseCodes;
+use FOG\Router\Route;
+use FOG\Util\DeployPolicy;
+
+/**
+ * Handles the session in db.
+ *
+ * @category MulticastSession
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+class MulticastSession extends FOGController
+{
+    /**
+     * The multicast sessions table.
+     *
+     * @var string
+     */
+    protected $databaseTable = 'multicastSessions';
+    /**
+     * The multicast sessions common and column names.
+     *
+     * @var array
+     */
+    protected $databaseFields = [
+        'id' => 'msID',
+        'name' => 'msName',
+        'port' => 'msBasePort',
+        'logpath' => 'msLogPath',
+        'image' => 'msImage',
+        'clients' => 'msClients',
+        'sessclients' => 'msSessClients',
+        'interface' => 'msInterface',
+        'starttime' => 'msStartDateTime',
+        'percent' => 'msPercent',
+        'stateID' => 'msState',
+        'completetime' => 'msCompleteDateTime',
+        'isDD' => 'msIsDD',
+        'storagegroupID' => 'msNFSGroupID',
+        'shutdown' => 'msShutdown',
+        'maxwait' => 'msMaxwait',
+        'senderpid' => 'msSenderPID',
+        'sendernode' => 'msSenderNode',
+        'senderstart' => 'msSenderStart',
+        'anon5' => 'msAnon5',
+        'transferstart' => 'msTransferStart',
+        // 0 Auto, 4 IPv4, 6 IPv6 (#2152).
+        'family' => 'msFamily',
+        // The predicted time of the session in seconds, from
+        // HostImagingRate::predictSeconds() when a group deploy created it
+        // (#2469). NULL otherwise.
+        'predictedSecs' => 'msPredictedSecs'
+    ];
+    /**
+     * Additional Fields
+     *
+     * @var array
+     */
+    protected $additionalFields = [
+        'imagename',
+        'state'
+    ];
+    /**
+     * Database -> Class field relationships
+     *
+     * @var array
+     */
+    protected $databaseFieldClassRelationships = [
+        'Image' => [
+            'id',
+            'image',
+            'imagename'
+        ],
+        'TaskState' => [
+            'id',
+            'stateID',
+            'state'
+        ]
+    ];
+    /**
+     * Get's the session's associated image object.
+     *
+     * @return object
+     */
+    public function getImage()
+    {
+        return new Image($this->get('image'));
+    }
+    /**
+     * Get's the session's task state.
+     *
+     * @return object
+     */
+    public function getTaskState()
+    {
+        return new TaskState($this->get('stateID'));
+    }
+    /**
+     * The states in which a session is considered to be occupying capacity.
+     *
+     * @return array
+     */
+    public static function activeStates()
+    {
+        return self::fastmerge(
+            self::getQueuedStates(),
+            (array)self::getProgressState()
+        );
+    }
+    /**
+     * How many sessions are currently active, server wide.
+     *
+     * @return int
+     */
+    public static function activeCount()
+    {
+        return (int)Route::getCount(
+            'multicastsession',
+            ['stateID' => self::activeStates()]
+        );
+    }
+    /**
+     * The base ports currently held by active sessions.
+     *
+     * @return array
+     */
+    public static function activePorts()
+    {
+        return array_map(
+            'intval',
+            (array)Route::getIds(
+                'multicastsession',
+                ['stateID' => self::activeStates()],
+                'port'
+            )
+        );
+    }
+    /**
+     * The configured pool of multicast base ports.
+     *
+     * FOG_MULTICAST_PORT_OVERRIDE accepts a comma separated list, one entry
+     * per concurrently runnable session. Entries that udp-sender could not
+     * use are dropped rather than allowed to fail at spawn time: it takes
+     * the base port and base+1, so the value has to be even and leave room
+     * above it. An empty or entirely unusable setting yields an empty pool,
+     * which callers treat as "not configured".
+     *
+     * @return array
+     */
+    public static function portPool()
+    {
+        $raw = (string)self::getSetting('FOG_MULTICAST_PORT_OVERRIDE');
+        $ports = [];
+        foreach (preg_split('#[\s,]+#', $raw, -1, PREG_SPLIT_NO_EMPTY) as $p) {
+            if (!ctype_digit($p)) {
+                continue;
+            }
+            $p = (int)$p;
+            if ($p < 1024 || $p > 65534 || $p % 2 !== 0) {
+                continue;
+            }
+            $ports[$p] = $p;
+        }
+        return array_values($ports);
+    }
+    /**
+     * Throws when the server is already running its configured maximum.
+     *
+     * FOG_MULTICAST_MAX_SESSIONS was only ever checked when a session was
+     * created from Image Management, so sessions created from a host, a
+     * group or a booting machine walked straight past it and the setting
+     * never meant what it said.
+     *
+     * @param int $sessions How many new sessions the caller is about to
+     *                      create. A group deploy split by storage group
+     *                      (#2313) asks for all of them at once, so a full
+     *                      server refuses before the first is created.
+     *
+     * @throws Exception
+     * @return void
+     */
+    public static function assertCapacity($sessions = 1)
+    {
+        $max = (int)self::getSetting('FOG_MULTICAST_MAX_SESSIONS');
+        if ($max > 0 && self::activeCount() + max(1, (int)$sessions) > $max) {
+            throw new \Exception(
+                sprintf(
+                    // FOG_MULTICAST_MAX_SESSIONS of 1 is a normal setting on
+                    // a small server, and it is the one value this sentence
+                    // used to get wrong: "run 1 multicast tasks".
+                    /* translators: %d is a number of concurrent sessions */
+                    ngettext(
+                        'Server is only configured to run %d multicast task',
+                        'Server is only configured to run %d multicast tasks',
+                        $max
+                    ),
+                    $max
+                )
+            );
+        }
+    }
+    /**
+     * The implicit pool used when FOG_MULTICAST_PORT_OVERRIDE is not set.
+     *
+     * FOG_UDPCAST_STARTINGPORT is the base and each concurrent session takes
+     * two ports (udp-sender uses base and base+1), so the window is
+     * base .. base + 2 * FOG_MULTICAST_MAX_SESSIONS. That is exactly the
+     * range the installer opens in the firewall, and the two are meant to be
+     * read together -- see _firewallPortList() in lib/common/functions.sh.
+     *
+     * @return array
+     */
+    public static function defaultPortPool()
+    {
+        $base = (int)self::getSetting('FOG_UDPCAST_STARTINGPORT');
+        // Falls back to the installer's UDPCAST_STARTINGPORT default rather
+        // than to something arbitrary, so an unusable setting still lands
+        // inside the firewalled window.
+        if ($base < 1024 || $base > 65534 || $base % 2 !== 0) {
+            $base = 63100;
+        }
+        $sessions = (int)self::getSetting('FOG_MULTICAST_MAX_SESSIONS');
+        // 0 means "no cap" to assertCapacity(), but a pool has to be finite.
+        // 64 matches the installer default and the window it firewalls.
+        if ($sessions < 1) {
+            $sessions = 64;
+        }
+        $ports = [];
+        for ($p = $base; $p <= $base + (2 * $sessions) && $p <= 65534; $p += 2) {
+            $ports[] = $p;
+        }
+        return $ports;
+    }
+    /**
+     * Picks a base port for a new session.
+     *
+     * The first port no active session is holding is taken, which is what
+     * makes the pool a concurrency limit rather than one shared port every
+     * session collided on. Without an explicit pool the same rule is applied
+     * to the implicit window above, so both paths behave identically.
+     *
+     * This used to rotate FOG_UDPCAST_STARTINGPORT through
+     * mt_rand(24576, 32766) * 2 after every allocation, which was wrong three
+     * times over:
+     *
+     *   - it spanned the whole upper port space, so only ~0.8% of sessions
+     *     landed in the range the installer firewalls. A firewalled server
+     *     multicast once and then failed silently -- the task starts and no
+     *     client ever receives data.
+     *   - 49152-60999 overlaps Linux's default ephemeral range, so udp-sender
+     *     could be handed a port the kernel had already issued to something.
+     *   - FOG_UDPCAST_STARTINGPORT is an admin-editable setting. Overwriting
+     *     it after every session meant a value set in the UI never survived
+     *     to be used twice.
+     *
+     * Nothing rotates now. The setting means what its own description says:
+     * the starting port. Deliberately kept as lowest-free rather than random
+     * -- a bounded window plus random selection collides constantly, which is
+     * the bug the rotation was papering over in the first place.
+     *
+     * @param array $taken Ports the caller already picked for sessions it
+     *                     has not saved yet. A group deploy split by storage
+     *                     group (#2313) picks every port before it saves the
+     *                     first session, and the saved sessions are the only
+     *                     thing activePorts() can see.
+     *
+     * @throws Exception
+     * @return int
+     */
+    public static function allocatePort(array $taken = [])
+    {
+        $pool = self::portPool();
+        if (!count($pool)) {
+            $pool = self::defaultPortPool();
+        }
+        $inUse = array_merge(self::activePorts(), array_map('intval', $taken));
+        foreach ($pool as $port) {
+            if (!in_array($port, $inUse, true)) {
+                return $port;
+            }
+        }
+        throw new \Exception(
+            _('Every configured multicast port is already in use')
+        );
+    }
+    /**
+     * Creates one multicast session and its tasks for a list of hosts.
+     *
+     * The multicast arm of Group::createImagePackage(), extracted so that
+     * Retry incomplete hosts (#2259) builds a session the same way a group
+     * deploy does. It saves a Queued session, then inserts
+     * the task rows and the multicastSessionsAssoc rows in two batches. Each
+     * task row carries the session id in taskMulticastSessionID, the lasting
+     * link that survives the assoc row being deleted on cancel.
+     *
+     * The caller does every check on the hosts, image and nodes, passes
+     * assertCapacity() and allocatePort(), and only then cancels whatever
+     * the new tasks replace. This method runs last.
+     *
+     * @param array  $hostIDs     The hosts to task. Never empty.
+     * @param object $TaskType    The task type, as Route::getItem('tasktype')
+     *                            returns it: it needs ->id.
+     * @param Image  $Image       The image to send.
+     * @param object $StorageGroup The image's storage group.
+     * @param object $StorageNode The storage node that serves the session.
+     * @param string $taskName    The session and task name.
+     * @param string $username    The user creating the tasks.
+     * @param mixed  $shutdown    Shut the hosts down after the deploy.
+     * @param mixed  $debug       Is the tasking debug.
+     * @param mixed  $wol         Wake the hosts on LAN.
+     * @param string $passreset   The account to reset, if any.
+     * @param int    $family      The IP family: 0 Auto, 4 or 6 (#2152).
+     * @param int    $port        The base port, from allocatePort(). The
+     *                            caller allocates it, after assertCapacity()
+     *                            and before it cancels anything, so a refusal
+     *                            cancels nothing.
+     * @param int|null $predictedSecs The predicted time of the session, in
+     *                            seconds (#2469). Group deploys pass
+     *                            HostImagingRate::predictSeconds(); null,
+     *                            the default (Retry incomplete hosts),
+     *                            stores NULL.
+     *
+     * @throws \Exception When the session cannot be saved.
+     *
+     * @return array sessionID and taskIDs.
+     */
+    public static function createForHosts(
+        array $hostIDs,
+        $TaskType,
+        $Image,
+        $StorageGroup,
+        $StorageNode,
+        $taskName,
+        $username,
+        $shutdown,
+        $debug,
+        $wol,
+        $passreset,
+        $family,
+        $port,
+        $predictedSecs = null
+    ) {
+        $hostIDs = array_values($hostIDs);
+        $hostCount = count($hostIDs);
+        if ($hostCount < 1) {
+            throw new \Exception(_('No hosts to task'));
+        }
+        $MulticastSession = (new MulticastSession())
+            ->set('name', $taskName)
+            ->set('port', (int)$port)
+            ->set('logpath', $Image->get('path'))
+            ->set('image', $Image->get('id'))
+            ->set('interface', $StorageNode->get('interface'))
+            // QUEUED, and never NULL or 0. FOGMulticastManager selects
+            // sessions with `stateID IN getQueuedStates()`, which is
+            // range(0, 2) -- so the 0 this used to write was matched by that
+            // list and the session was picked up. Schema step 386 read the
+            // 0 as the "no reference" sentinel it is everywhere else and made
+            // it NULL, and a NULL matches no IN list: the session was
+            // created, its tasks were queued, the machines booted and
+            // waited, and no udp-sender was ever started. The Active
+            // Multicast Tasks grid could not show it either -- it joins
+            // msState to taskStates -- so there was no way to cancel it from
+            // the UI. Reported in forum topic 18238.
+            //
+            // 1 is a real taskStates row, which is what the column's foreign
+            // key wants, and "queued" is what an unstarted session actually
+            // IS. The daemon moves it to In-Progress when it starts the
+            // sender.
+            ->set('stateID', self::getQueuedState())
+            ->set('starttime', self::niceDate()->format('Y-m-d H:i:s'))
+            ->set('percent', 0)
+            ->set('isDD', $Image->get('imageTypeID'))
+            ->set('maxwait', self::getSetting('FOG_UDPCAST_MAXWAIT') * 60)
+            ->set('storagegroupID', $StorageGroup->get('id'))
+            // The session records its shutdown flag (#2259). A group deploy
+            // wrote it on the task rows only, so the session page showed
+            // "No" and a retry lost the flag.
+            ->set('shutdown', (int)(bool)$shutdown)
+            ->set('family', (int)$family)
+            ->set(
+                'predictedSecs',
+                null === $predictedSecs ? null : (int)$predictedSecs
+            );
+        // A deletemass() of multicastsessionassociation by 'hostID' used to
+        // hang off this save(). That table has only ever had
+        // msaID/msID/tID -- there is no hostID -- so _buildSql mapped the
+        // unknown key to an empty identifier and MariaDB rejected the
+        // statement outright (ER_BAD_FIELD_ERROR). deletemass() never checks
+        // its return and PDODB::$throwOnQueryError is off, so it failed
+        // silently and had done since it was added (222c247a8 merely
+        // converted an equally wrong ->destroy()). Nothing depended on it:
+        // assoc rows are cleared by taskID in TaskManager::cancel() and by
+        // msID in cancel()/complete(). Removed rather than repaired -- a
+        // taskID rewrite would duplicate that cleanup and start deleting rows
+        // this path has never deleted.
+        //
+        // A failed save() is refused here. Left alone, the task rows below
+        // were written with an empty session id (#2259).
+        if (!$MulticastSession->save()) {
+            throw new \Exception(_('Failed to create multicast task'));
+        }
+        $sessionID = (int)$MulticastSession->get('id');
+        $batchFields = [
+            'name',
+            'createdBy',
+            'hostID',
+            'isForced',
+            'stateID',
+            'typeID',
+            'storagenodeID',
+            'wol',
+            'imageID',
+            'shutdown',
+            'isDebug',
+            'passreset',
+            // The lasting link to the session (#2259).
+            'multicastSessionID',
+        ];
+        $batchTask = [];
+        for ($i = 0; $i < $hostCount; ++$i) {
+            $batchTask[] = [
+                $taskName,
+                $username,
+                $hostIDs[$i],
+                0,
+                self::getQueuedState(),
+                $TaskType->id,
+                $StorageNode->get('id'),
+                $wol,
+                $Image->get('id'),
+                $shutdown,
+                $debug,
+                $passreset,
+                $sessionID,
+            ];
+        }
+        // The ids are read back below, so the insert's own two return values
+        // are not used. insertBatch() throws when the server rejects a
+        // chunk, so a partial write cannot reach the read silently.
+        (new TaskManager())->insertBatch($batchFields, $batchTask);
+        // Read the task ids back rather than reconstructing them.
+        //
+        // insertBatch() chunks the values into groups of 500, so a batch
+        // of more than 500 hosts is written by several statements. The
+        // first id it reports belongs to the FIRST chunk, while the row
+        // count it reports is the SUM over all of them -- and each chunk
+        // takes its own auto-increment allocation. Another connection
+        // writing to `tasks` between two chunks pushes the later chunk's
+        // ids up, so range($first_id, $first_id + $affected_rows - 1)
+        // hands the tail hosts task ids that belong to someone else, or
+        // to nothing at all.
+        //
+        // The tasks carry the session id themselves (taskMulticastSessionID
+        // is in the batch field list above), so they can simply be asked
+        // for. The sibling code makes the same point about range():
+        // Group::_createSnapinTasking() notes that a short count makes
+        // range() count DOWN and hand back [0, -1], and guards each index.
+        //
+        // Read directly rather than through Route::getIds(): that applies
+        // the caller's site scope, and a session's own tasks must all be
+        // associated regardless of who is looking. Ordered by id so the
+        // returned list is the insertion order, which is what the callers
+        // of taskIDs expect.
+        $rows = self::$DB->query(
+            'SELECT `taskID` FROM `tasks` '
+            . 'WHERE `taskMulticastSessionID` = :sessionID '
+            . 'ORDER BY `taskID` ASC',
+            [],
+            [':sessionID' => $sessionID]
+        )->fetch(\PDO::FETCH_ASSOC, 'fetch_all')->get();
+        $ids = [];
+        foreach ((array)$rows as $row) {
+            $taskID = (int)($row['taskID'] ?? 0);
+            if ($taskID < 1) {
+                continue;
+            }
+            $ids[] = $taskID;
+        }
+        $multicastsessionassocs = [];
+        foreach ($ids as $taskID) {
+            $multicastsessionassocs[] = [
+                $sessionID,
+                $taskID,
+            ];
+        }
+        (new MulticastSessionAssociationManager())
+            ->insertBatch(
+                [
+                    'msID',
+                    'taskID',
+                ],
+                $multicastsessionassocs
+            );
+        return [
+            'sessionID' => $sessionID,
+            'taskIDs' => $ids
+        ];
+    }
+    /**
+     * Returns the task ids associated with this session.
+     *
+     * @return array
+     */
+    public function getAssociatedTaskIDs()
+    {
+        return (array)Route::getIds(
+            'multicastsessionassociation',
+            ['msID' => $this->get('id')],
+            'taskID'
+        );
+    }
+    /**
+     * Can a client still join this session?
+     *
+     * A row in multicastSessionsAssoc is not a seat on the wire. udp-sender
+     * transmits once --min-receivers have connected or --max-wait elapses,
+     * whichever comes first, and anything joining after that receives a
+     * partial image while still being reported as part of the session. The
+     * window is therefore open only until the sender actually begins
+     * sending: before it is spawned at all, or while it is still holding
+     * for stragglers that have not arrived.
+     *
+     * @return bool
+     */
+    public function isJoinable()
+    {
+        if (!$this->isValid()) {
+            return false;
+        }
+        // No sender yet, so nothing has been transmitted.
+        if ((int)$this->get('senderpid') < 1) {
+            return true;
+        }
+        // The manager records the moment udp-sender's log says the
+        // transfer started. That is the one signal that counts every
+        // receiver. A machine that joined by name before forum 18086 had no
+        // task, so the association count below never saw it; one that joins
+        // now has a hostless task and an association row, and this stays the
+        // signal for any join that is not counted there. Issue #1922.
+        if ($this->get('transferstart')) {
+            return false;
+        }
+        // An unsized session was started with --min-receivers set to
+        // whatever had already joined, so it can begin transmitting at any
+        // moment and there is no window left to reason about.
+        $expected = (int)$this->get('sessclients');
+        if ($expected < 1) {
+            return false;
+        }
+        $start = $this->get('senderstart');
+        if (!$start) {
+            return false;
+        }
+        // Everyone expected has arrived, so the hold has been satisfied and
+        // transmission has begun.
+        if (count($this->getAssociatedTaskIDs()) >= $expected) {
+            return false;
+        }
+        return self::niceDate()->getTimestamp()
+            < (strtotime($start) + (int)$this->get('maxwait'));
+    }
+    /**
+     * The sender's first wait for this session, in whole minutes.
+     *
+     * FOS reads this as mcastMaxWait and derives udp-receiver's
+     * --start-timeout from it, so a host that boots after its sender has
+     * started, or has given up, fails instead of waiting forever. The
+     * kernel argument is in minutes because the 1.5 line already sends
+     * FOG_UDPCAST_MAXWAIT under that name and FOS serves both. maxwait is
+     * stored in seconds; 0 means the session took the global setting.
+     *
+     * @return int
+     */
+    public function maxwaitMinutes()
+    {
+        $seconds = (int)$this->get('maxwait');
+        if ($seconds > 0) {
+            return (int)ceil($seconds / 60);
+        }
+        return max(1, (int)self::getSetting('FOG_UDPCAST_MAXWAIT'));
+    }
+    /**
+     * Lowers the number of hosts this session waits for.
+     *
+     * Called when one host is canceled out of a session that keeps running.
+     * sessclients is the size a session was created for, and
+     * MulticastTask::getAllMulticastTasks() holds udp-sender for
+     * max(associated, sessclients) receivers. Left alone, a session sized for N would still wait for the
+     * host just removed. A session created without a size (sessclients 0)
+     * is sized by its associations, and the caller has already deleted
+     * this host's row, so there is nothing to lower.
+     *
+     * The column is written directly, not through save(): this object may
+     * be stale, and save() writes every field it holds. The object takes
+     * the new value too, so a cancel() that follows does not write the old
+     * one back.
+     *
+     * @param int $removed How many hosts left the session.
+     *
+     * @return int How many machines the session still expects by name.
+     */
+    public function removeExpectedClients($removed = 1)
+    {
+        $expected = (int)$this->get('sessclients');
+        $removed = (int)$removed;
+        if ($expected < 1 || $removed < 1) {
+            return max(0, $expected);
+        }
+        $left = max(0, $expected - $removed);
+        (new MulticastSessionManager())->update(
+            ['id' => $this->get('id')],
+            '',
+            ['sessclients' => $left]
+        );
+        $this->set('sessclients', $left);
+        return $left;
+    }
+    /**
+     * Is a session in one of the active states?
+     *
+     * The one copy of the test: isWaiting(), startNow() and the session
+     * page's payload all read it, so they cannot drift apart (#2258).
+     *
+     * @param mixed $stateID The session's state id.
+     *
+     * @return bool
+     */
+    public static function isActive($stateID): bool
+    {
+        return in_array(
+            (int)$stateID,
+            array_map('intval', self::activeStates()),
+            true
+        );
+    }
+    /**
+     * Is a session still waiting for hosts, so Start Now means something?
+     *
+     * True when the session is in an active state and the sender's log has
+     * not yet shown the transfer start. The Start Now button's state and the
+     * server's refusal must agree, so both read this one test (#2258).
+     *
+     * @param mixed $stateID       The session's state id.
+     * @param mixed $transferstart The session's transfer start time.
+     *
+     * @return bool
+     */
+    public static function isWaiting($stateID, $transferstart): bool
+    {
+        return self::isActive($stateID) && empty($transferstart);
+    }
+    /**
+     * Starts the transfer now, with the hosts that have joined.
+     *
+     * udp-sender holds for the number of receivers the session was sized
+     * for, until --max-wait. This does not talk to udp-sender. It cancels
+     * the tasks that have not arrived and lowers sessclients to the hosts
+     * left, and MulticastTask::startIfAllConnected() then sends the start
+     * message on its next tick: the session expects fewer hosts than
+     * udp-sender was launched with, and every remaining task has arrived.
+     * Issue #2258.
+     *
+     * The limit: a host that checked in but whose receiver never connects
+     * still holds the start, up to --max-wait.
+     *
+     * @throws \Exception 404 for no such session, 409 when the session has
+     *                    started, is not active, or no host has joined.
+     *
+     * @return int How many tasks were canceled.
+     */
+    public function startNow()
+    {
+        if (!$this->isValid()) {
+            throw new \Exception(
+                _('No such multicast session.'),
+                HTTPResponseCodes::HTTP_NOT_FOUND
+            );
+        }
+        // Two messages, one predicate: isWaiting() is what the button reads,
+        // so this refusal can never disagree with it.
+        if (!self::isWaiting($this->get('stateID'), $this->get('transferstart'))) {
+            throw new \Exception(
+                self::isActive($this->get('stateID'))
+                    ? _('This multicast session has already started.')
+                    : _('This multicast session is no longer active.'),
+                HTTPResponseCodes::HTTP_CONFLICT
+            );
+        }
+        $ids = $this->getAssociatedTaskIDs();
+        // An empty id list can match every row in a filter, so it is never
+        // passed to one.
+        $arrived = [];
+        if (count($ids)) {
+            $arrived = (array)Route::getIds(
+                'task',
+                [
+                    'id' => $ids,
+                    'stateID' => [
+                        self::getCheckedInState(),
+                        self::getProgressState()
+                    ]
+                ]
+            );
+        }
+        // With nobody here there is nothing to start, and canceling the
+        // rest would empty the session.
+        if (!count($arrived)) {
+            throw new \Exception(
+                _('No host has joined this session yet.'),
+                HTTPResponseCodes::HTTP_CONFLICT
+            );
+        }
+        $unarrived = [];
+        // $ids cannot be empty here: an arrived task came from it, and an
+        // empty list already threw 409 above.
+        $queued = (array)Route::getIds(
+            'task',
+            [
+                'id' => $ids,
+                'stateID' => [self::getQueuedState()]
+            ]
+        );
+        foreach ($queued as $queuedID) {
+            // A hostless token task from an old FOS never checks in but
+            // may already be connected, so it is kept. Same rule as
+            // MulticastTask::startIfAllConnected().
+            if ((new Task($queuedID))->isHostless()) {
+                continue;
+            }
+            $unarrived[] = $queuedID;
+        }
+        if (count($unarrived)) {
+            (new TaskManager())->cancel($unarrived);
+        }
+        // A session joined by name expects machines that have no task, so
+        // the cancel above did not lower sessclients far enough. Written
+        // directly, not through save(): see removeExpectedClients().
+        $left = count($this->getAssociatedTaskIDs());
+        if ((int)$this->get('sessclients') > $left) {
+            (new MulticastSessionManager())->update(
+                ['id' => $this->get('id')],
+                '',
+                ['sessclients' => $left]
+            );
+            $this->set('sessclients', $left);
+        }
+        return count($unarrived);
+    }
+    /**
+     * The hosts of this session that can be retried (#2259).
+     *
+     * A host qualifies when its latest task in this session is Failed or
+     * Canceled. The tasks of the session are found by the lasting link
+     * taskMulticastSessionID and by the association rows, so a task from
+     * before schema 491, and a task canceled by hand, are both found. A
+     * canceled task has lost its association row, which is why the column
+     * exists. The latest task of a host is its highest task id: a host whose
+     * latest task is Complete or still active is not a candidate.
+     * A hostless task and a host that no longer exists are left out.
+     *
+     * @return array A list of rows: hostID, hostName, taskID, stateName.
+     */
+    public function retryCandidates(): array
+    {
+        if (!$this->isValid()) {
+            return [];
+        }
+        $tasks = $this->_sessionTasks(['id', 'hostID', 'stateID']);
+        // The latest task of each host wins.
+        ksort($tasks);
+        $latest = [];
+        foreach ($tasks as $taskID => $task) {
+            $hostID = (int)$task['hostID'];
+            if ($hostID > 0) {
+                $latest[$hostID] = $task;
+            }
+        }
+        $failed = (int)self::getFailedState();
+        $canceled = (int)self::getCancelledState();
+        $incomplete = [];
+        foreach ($latest as $hostID => $task) {
+            $stateID = (int)$task['stateID'];
+            if ($stateID === $failed || $stateID === $canceled) {
+                $incomplete[$hostID] = $task;
+            }
+        }
+        if (count($incomplete) < 1) {
+            return [];
+        }
+        // A host that a later deploy already completed is done, whichever
+        // session that deploy was in: a retry's own session is a new one, so
+        // the latest task above never sees it. A newer ACTIVE task is not
+        // dropped here, retryPlan() leaves that host out as busy.
+        foreach ((array)Route::getIds(
+            'task',
+            [
+                'hostID' => array_keys($incomplete),
+                'stateID' => [(int)self::getCompleteState()],
+                'typeID' => [TaskType::DEPLOY, TaskType::MULTICAST]
+            ],
+            ['id', 'hostID']
+        ) as $done) {
+            $hostID = (int)$done['hostID'];
+            if (isset($incomplete[$hostID])
+                && (int)$done['id'] > (int)$incomplete[$hostID]['id']
+            ) {
+                unset($incomplete[$hostID]);
+            }
+        }
+        if (count($incomplete) < 1) {
+            return [];
+        }
+        $hostNames = [];
+        foreach ((array)Route::getIds(
+            'host',
+            ['id' => array_keys($incomplete)],
+            ['id', 'name']
+        ) as $host) {
+            $hostNames[(int)$host['id']] = (string)$host['name'];
+        }
+        $stateNames = [];
+        foreach ((array)Route::getIds(
+            'taskstate',
+            ['id' => [$failed, $canceled]],
+            ['id', 'name']
+        ) as $state) {
+            $stateNames[(int)$state['id']] = (string)$state['name'];
+        }
+        $rows = [];
+        foreach ($incomplete as $hostID => $task) {
+            // A host that no longer exists has no name row.
+            if (!isset($hostNames[$hostID])) {
+                continue;
+            }
+            $rows[] = [
+                'hostID' => $hostID,
+                'hostName' => $hostNames[$hostID],
+                'taskID' => (int)$task['id'],
+                'stateName' => $stateNames[(int)$task['stateID']] ?? ''
+            ];
+        }
+        usort(
+            $rows,
+            function ($a, $b) {
+                return strnatcasecmp($a['hostName'], $b['hostName']);
+            }
+        );
+        return $rows;
+    }
+    /**
+     * Decides which of the selected hosts a retry would task, and how.
+     *
+     * Reads only. The selected ids are cut to retryCandidates(), so an id
+     * that is not a candidate is ignored, not an error. A host that holds an
+     * active imaging task is left out, by the same filter a group task uses
+     * (Group::activeTaskFilter()). Two or more hosts left means one new
+     * multicast session; one host left means a unicast deploy (#2259).
+     *
+     * @param array $hostIDs The hosts the admin selected.
+     *
+     * @throws \Exception 409 when no selected host is a candidate, or every
+     *                    one of them already has a task.
+     *
+     * @return array mode ('multicast' or 'unicast'), hostIDs (to task),
+     *               names (their names, by host id) and leftOut (the names
+     *               of the hosts left out).
+     */
+    public function retryPlan(array $hostIDs): array
+    {
+        $candidates = [];
+        foreach ($this->retryCandidates() as $row) {
+            $candidates[(int)$row['hostID']] = $row['hostName'];
+        }
+        $selected = array_values(
+            array_intersect(
+                array_unique(array_map('intval', $hostIDs)),
+                array_keys($candidates)
+            )
+        );
+        if (count($selected) < 1) {
+            throw new \Exception(
+                _('None of the selected hosts can be retried.'),
+                HTTPResponseCodes::HTTP_CONFLICT
+            );
+        }
+        // Every imaging type shares one init list, so the multicast type's
+        // is the one a group multicast task checks against too.
+        $busy = [];
+        foreach ((array)Route::getIds(
+            'task',
+            Group::activeTaskFilter(
+                $selected,
+                (new TaskType())->isInitNeededTasking(true)
+            ),
+            ['id', 'hostID']
+        ) as $active) {
+            $busy[(int)$active['hostID']] = true;
+        }
+        $leftOut = [];
+        $tasking = [];
+        foreach ($selected as $hostID) {
+            if (isset($busy[$hostID])) {
+                $leftOut[] = $candidates[$hostID];
+                continue;
+            }
+            $tasking[$hostID] = $candidates[$hostID];
+        }
+        if (count($tasking) < 1) {
+            throw new \Exception(
+                _('Every selected host already has a task.'),
+                HTTPResponseCodes::HTTP_CONFLICT
+            );
+        }
+        return [
+            'mode' => count($tasking) > 1 ? 'multicast' : 'unicast',
+            'hostIDs' => array_keys($tasking),
+            'names' => $tasking,
+            'leftOut' => $leftOut
+        ];
+    }
+    /**
+     * Does any task of this session carry the shutdown flag?
+     *
+     * The tasks are found by the lasting link and by the association rows,
+     * as retryCandidates() finds them (#2259).
+     *
+     * @return bool
+     */
+    private function _anyTaskShutdown(): bool
+    {
+        foreach ($this->_sessionTasks(['id', 'shutdown']) as $task) {
+            if (!empty($task['shutdown'])) {
+                return true;
+            }
+        }
+        return false;
+    }
+    /**
+     * The acting user's change of Shutdown after deploy for a session.
+     *
+     * The checks of startnowPost(), kept with the work so a test can drive
+     * them: a session outside the user's site scope is not found, and the
+     * user must be allowed to start multicast tasks (#2286).
+     *
+     * @param int  $sessionID The session.
+     * @param bool $shutdown  Shut the hosts down after the deploy.
+     *
+     * @throws \Exception 404 for a session out of scope, 403 for the type.
+     *
+     * @return int How many tasks changed.
+     */
+    public static function changeShutdown(int $sessionID, bool $shutdown): int
+    {
+        if (!BootPin::sessionInScope($sessionID)) {
+            throw new \Exception(
+                _('No such multicast session.'),
+                HTTPResponseCodes::HTTP_NOT_FOUND
+            );
+        }
+        Authorization::assertTaskType(
+            TaskType::MULTICAST,
+            'multicastsession',
+            $sessionID
+        );
+        return (new self($sessionID))->setShutdown($shutdown);
+    }
+    /**
+     * Sets the shutdown flag of the session and of its unfinished tasks.
+     *
+     * FOS reads the task flag from the completion reply, so a change made
+     * while the session runs reaches every host that has not finished
+     * (#2286). Only a live task changes: Queued, Checked In or In Progress.
+     * A task in any other state keeps its flag.
+     * The tasks are found as _sessionTasks() finds them.
+     *
+     * @param bool $shutdown Shut the hosts down after the deploy.
+     *
+     * @throws \Exception 404 for no such session.
+     *
+     * @return int How many tasks changed.
+     */
+    public function setShutdown(bool $shutdown): int
+    {
+        if (!$this->isValid()) {
+            throw new \Exception(
+                _('No such multicast session.'),
+                HTTPResponseCodes::HTTP_NOT_FOUND
+            );
+        }
+        $flag = $shutdown ? 1 : 0;
+        // Written directly, not through save(), as startNow() does.
+        (new MulticastSessionManager())->update(
+            ['id' => $this->get('id')],
+            '',
+            ['shutdown' => $flag]
+        );
+        $this->set('shutdown', $flag);
+        $live = self::getLiveStates();
+        $unfinished = [];
+        foreach ($this->_sessionTasks(['id', 'stateID']) as $taskID => $task) {
+            if (in_array((int)$task['stateID'], $live, true)) {
+                $unfinished[] = $taskID;
+            }
+        }
+        // An empty id list can match every row in a filter, so it is never
+        // passed to one.
+        if (count($unfinished) > 0) {
+            (new TaskManager())->update(
+                ['id' => $unfinished],
+                '',
+                ['shutdown' => $flag]
+            );
+        }
+        return count($unfinished);
+    }
+    /**
+     * Takes the stored shutdown flag before cancel() or complete() saves.
+     *
+     * The multicast manager loads the session once, when it first sees it,
+     * and later calls cancel() or complete() on that object. save() writes
+     * every field, so without this it puts back the flag the session
+     * started with, after an admin changed it with setShutdown() (#2286).
+     * Retry incomplete hosts then made its tasks with the old flag.
+     *
+     * @return void
+     */
+    private function _rereadShutdown()
+    {
+        $stored = Route::getIds(
+            'multicastsession',
+            ['id' => $this->get('id')],
+            'shutdown'
+        );
+        if (count($stored) > 0) {
+            $this->set('shutdown', (int)reset($stored));
+        }
+    }
+    /**
+     * The tasks this session ever had, keyed by task id (#2259).
+     *
+     * A task is found by its lasting link (taskMulticastSessionID) and by
+     * its association row, for a task made before the link column existed.
+     * This is the one copy of that rule.
+     *
+     * @param array $fields The task fields to read; must include 'id'.
+     *
+     * @return array
+     */
+    private function _sessionTasks(array $fields): array
+    {
+        $tasks = [];
+        foreach ((array)Route::getIds(
+            'task',
+            ['multicastSessionID' => (int)$this->get('id')],
+            $fields
+        ) as $task) {
+            $tasks[(int)$task['id']] = $task;
+        }
+        // A task that has an association row and no link yet. An empty id
+        // list must never reach a filter: it could match all rows.
+        $assocIDs = array_diff(
+            array_map('intval', $this->getAssociatedTaskIDs()),
+            array_keys($tasks)
+        );
+        if (count($assocIDs) > 0) {
+            foreach ((array)Route::getIds(
+                'task',
+                ['id' => array_values($assocIDs)],
+                $fields
+            ) as $task) {
+                $tasks[(int)$task['id']] = $task;
+            }
+        }
+        return $tasks;
+    }
+    /**
+     * Retries the selected hosts of this session (#2259).
+     *
+     * Two or more hosts become one new multicast session, and one host
+     * becomes a unicast Deploy task, both of this session's image. The
+     * session's own shutdown flag and IP family carry over. The original
+     * hosts are not touched: their old tasks stay Failed or Canceled.
+     *
+     * This does not check permissions. The caller must hold task.task, must
+     * have checked the site scope of the session and of every host, and must
+     * have checked the task type permission (TaskManagement::retryhostsPost()
+     * does all three).
+     *
+     * @param array       $hostIDs    The hosts the admin selected.
+     * @param string      $username   The user creating the tasks.
+     * @param string|null $expectMode The mode the caller checked the task
+     *                                type permission for: 'multicast' or
+     *                                'unicast'. A host can get a task between
+     *                                the caller's check and this plan, which
+     *                                would change the mode; the retry then
+     *                                refuses rather than create a task type
+     *                                nobody checked. Null skips the check.
+     *
+     * @throws \Exception 409 for no candidate, every host busy, a changed
+     *                    mode, or an image that is not valid or not enabled.
+     *
+     * @return array mode, sessionID (null for unicast), taskIDs, retried
+     *               (host names) and leftOut (host names).
+     */
+    public function retryHosts(
+        array $hostIDs,
+        string $username,
+        ?string $expectMode = null
+    ): array {
+        $plan = $this->retryPlan($hostIDs);
+        if (null !== $expectMode && $plan['mode'] !== $expectMode) {
+            throw new \Exception(
+                _('The hosts changed. Reload the page and try again.'),
+                HTTPResponseCodes::HTTP_CONFLICT
+            );
+        }
+        $Image = new Image($this->get('image'));
+        if (!$Image->isValid()) {
+            throw new \Exception(
+                _('Image is not valid'),
+                HTTPResponseCodes::HTTP_CONFLICT
+            );
+        }
+        if (!$Image->get('isEnabled')) {
+            throw new \Exception(
+                _('Image is not enabled'),
+                HTTPResponseCodes::HTTP_CONFLICT
+            );
+        }
+        // The session's name is cleared when it is canceled, so fall back to
+        // its number. A whole phrase with one %s, so a translation can move
+        // the name.
+        $name = '' !== trim((string)$this->get('name'))
+            ? (string)$this->get('name')
+            : sprintf(_('Session %d'), (int)$this->get('id'));
+        $taskName = sprintf(_('%s retry'), $name);
+        // A boolean, as every tasking caller passes it. The session's own
+        // flag, or a flag on any of its tasks: a group deploy made before
+        // #2259 wrote taskShutdown only, and its retry must keep it.
+        $shutdown = (bool)$this->get('shutdown')
+            || $this->_anyTaskShutdown();
+        $family = (int)$this->get('family');
+        $hostIDs = $plan['hostIDs'];
+        if ('unicast' === $plan['mode']) {
+            // One host: a unicast Deploy of this session's image. The task
+            // row names the image and the host's assigned image is not
+            // touched (Host::createImagePackage() $taskImageID).
+            $Deploy = Route::getItem('tasktype', TaskType::DEPLOY);
+            if (!$Deploy) {
+                throw new \Exception(
+                    _('Unable to find the Deploy task type'),
+                    HTTPResponseCodes::HTTP_CONFLICT
+                );
+            }
+            $Host = new Host($hostIDs[0]);
+            $Host->createImagePackage(
+                $Deploy,
+                $taskName,
+                $shutdown,
+                false,
+                false,
+                false,
+                $username,
+                '',
+                false,
+                false,
+                false,
+                false,
+                0,
+                0,
+                false,
+                $family,
+                0,
+                (int)$Image->get('id')
+            );
+            return [
+                'mode' => 'unicast',
+                'sessionID' => null,
+                'taskIDs' => [(int)$Host->get('task')->get('id')],
+                'retried' => array_values($plan['names']),
+                'leftOut' => $plan['leftOut']
+            ];
+        }
+        // This session's own group and its master, not the image's: a group
+        // deploy split by storage group (#2313) made this session in one of
+        // several groups, and the retried hosts belong with its sender. A
+        // session saved with no valid group falls back to the image's, where
+        // every session used to be made.
+        $StorageGroup = new StorageGroup($this->get('storagegroupID'));
+        if (!$StorageGroup->isValid()) {
+            $StorageGroup = $Image->getStorageGroup();
+        }
+        if (!$StorageGroup->isValid()) {
+            throw new \Exception(
+                _('The image storage group assigned is not valid'),
+                HTTPResponseCodes::HTTP_CONFLICT
+            );
+        }
+        $StorageNode = $StorageGroup->getMasterStorageNode();
+        if (!$StorageNode->isValid()) {
+            throw new \Exception(
+                _('Unable to find master Storage Node'),
+                HTTPResponseCodes::HTTP_CONFLICT
+            );
+        }
+        // Under Require Verified the master needs a verified copy (#2429),
+        // refused before anything is canceled.
+        DeployPolicy::assertNodeVerified($Image, $StorageNode, true);
+        // Past every check: a Deploy starts clean, so cancel the snapins an
+        // earlier task left queued, as a group deploy does (forum 18325).
+        // Capacity first, so a full server cancels nothing.
+        // The port too, before any cancel, as Group does: a refusal for
+        // either cancels nothing.
+        self::assertCapacity();
+        $port = self::allocatePort();
+        Host::cancelQueuedSnapins($hostIDs);
+        $made = self::createForHosts(
+            $hostIDs,
+            Route::getItem('tasktype', TaskType::MULTICAST),
+            $Image,
+            $StorageGroup,
+            $StorageNode,
+            $taskName,
+            $username,
+            $shutdown,
+            false,
+            false,
+            '',
+            $family,
+            $port
+        );
+        // A wget-less U-Boot board finds its task over TFTP only. Best
+        // effort, as Group::createImagePackage() does it.
+        UbootTftpSync::materializeMany($hostIDs);
+        return [
+            'mode' => 'multicast',
+            'sessionID' => $made['sessionID'],
+            'taskIDs' => array_map('intval', $made['taskIDs']),
+            'retried' => array_values($plan['names']),
+            'leftOut' => $plan['leftOut']
+        ];
+    }
+    /**
+     * Cancels this particular session.
+     *
+     * @return void
+     */
+    public function cancel()
+    {
+        $find = ['msID' => $this->get('id')];
+        $taskIDs = Route::getIds(
+            'multicastsessionassociation',
+            $find,
+            'taskID'
+        );
+        (new TaskManager())->update(
+            ['id' => $taskIDs],
+            '',
+            [
+                'stateID' => self::getCancelledState(),
+                'stateChangedTime' => self::niceDate()->format('Y-m-d H:i:s')
+            ]
+        );
+        Route::deletemass(
+            'multicastsessionassociation',
+            ['msID' => $this->get('id')]
+        );
+        $this->_rereadShutdown();
+        return $this
+            ->set('stateID', self::getCancelledState())
+            ->set('name', '')
+            ->set('clients', 0)
+            ->set('completetime', self::niceDate()->format('Y-m-d H:i:s'))
+            ->save();
+    }
+    /**
+     * Completes this particular session.
+     *
+     * The multicast manager calls this with $awaitCheckout = true when
+     * udp-sender exits on its own. At that moment the clients have only
+     * received the last partition. They still run their post-download
+     * steps and then check out through Post_Stage2, which is what closes
+     * each task and its imaging log. Completing their tasks here took
+     * the task away before that call arrived, so every client got "No
+     * Active Task found for Host" and the imaging log was never closed
+     * (forum topic 18254). In that mode the session is still closed, so
+     * it does not block the group, but the tasks of hosts that received
+     * the image are left for their own checkout, and so are their
+     * association rows, which is how checkout finds the session.
+     *
+     * @param bool $awaitCheckout leave received tasks for the client.
+     *
+     * @return void
+     */
+    public function complete($awaitCheckout = false)
+    {
+        $taskIDs = $this->getAssociatedTaskIDs();
+        $awaiting = [];
+        $now = self::niceDate()->format('Y-m-d H:i:s');
+        // An association row is not proof the host ever received anything.
+        // A task that never even checked in was never on the wire, so
+        // completing it reports a deployment that did not happen.
+        //
+        // The predicate is deliberately narrow. A host that arrived is at
+        // checked-in or, once TaskQueue::checkIn() has run, in progress, and
+        // checked-in (2) is itself inside getQueuedStates() (0..2), so
+        // testing against that whole set would cancel every task in every
+        // session. Only the states below checked-in mean "never arrived".
+        // Percent is avoided for the same reason: a task reporting 99 at the
+        // final flush is a success and must never be turned into a failure.
+        if (count($taskIDs)) {
+            $neverStarted = (array)Route::getIds(
+                'task',
+                [
+                    'id' => $taskIDs,
+                    'stateID' => array_values(
+                        array_diff(
+                            self::getQueuedStates(),
+                            [self::getCheckedInState()]
+                        )
+                    )
+                ]
+            );
+            $received = array_values(
+                array_diff($taskIDs, $neverStarted)
+            );
+            if ($awaitCheckout && count($received)) {
+                $awaiting = (array)Route::getIds(
+                    'task',
+                    [
+                        'id' => $received,
+                        'stateID' => [
+                            self::getCheckedInState(),
+                            self::getProgressState()
+                        ]
+                    ]
+                );
+            } elseif (count($received)) {
+                (new TaskManager())->update(
+                    ['id' => $received],
+                    '',
+                    [
+                        'stateID' => self::getCompleteState(),
+                        'stateChangedTime' => $now
+                    ]
+                );
+            }
+            if (count($neverStarted)) {
+                (new TaskManager())->update(
+                    ['id' => $neverStarted],
+                    '',
+                    [
+                        'stateID' => self::getCancelledState(),
+                        'stateChangedTime' => $now
+                    ]
+                );
+            }
+        }
+        $find = ['msID' => $this->get('id')];
+        if (count($awaiting)) {
+            $find['taskID'] = array_values(array_diff($taskIDs, $awaiting));
+        }
+        if (!isset($find['taskID']) || count($find['taskID'])) {
+            Route::deletemass('multicastsessionassociation', $find);
+        }
+        $this->_rereadShutdown();
+        return $this
+            ->set('stateID', self::getCompleteState())
+            ->set('name', '')
+            ->set('clients', 0)
+            ->set('completetime', self::niceDate()->format('Y-m-d H:i:s'))
+            ->save();
+    }
+}

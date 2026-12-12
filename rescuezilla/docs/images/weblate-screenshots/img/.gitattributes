@@ -1,0 +1,2 @@
+# Aggregate PXE snapshot: keep these screenshots as ordinary Git blobs.
+# The standalone Rescuezilla repository tracks them with Git LFS.

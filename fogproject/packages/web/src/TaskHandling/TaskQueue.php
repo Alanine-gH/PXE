@@ -1,0 +1,1448 @@
+<?php
+/**
+ * The queue handling system for FOG's checkin/checkout processes.
+ *
+ * PHP version 7.4+
+ *
+ * @category TaskQueue
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\TaskHandling;
+
+use FOG\Agent\DirectoryJoin;
+use FOG\Audit\Audit;
+use FOG\Boot\UbootTftpSync;
+use FOG\Exception\DeployRefused;
+use FOG\Items\HostImagingRate;
+use FOG\Items\Image;
+use FOG\Items\MulticastSession;
+use FOG\Items\MulticastSessionAssociation;
+use FOG\Items\StorageGroup;
+use FOG\Items\StorageNode;
+use FOG\Items\Task;
+use FOG\Items\TaskType;
+use FOG\Managers\HostManager;
+use FOG\Managers\ImageManifestFileManager;
+use FOG\Managers\ImageVerificationManager;
+use FOG\Router\Route;
+use FOG\Service\MulticastManager;
+use FOG\Util\DeployPolicy;
+use FOG\Util\FirmwareHold;
+use FOG\Util\Mailer;
+
+/**
+ * The queue handling system for FOG's checkin/checkout processes.
+ *
+ * @category TaskQueue
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+class TaskQueue extends TaskingElement
+{
+    /**
+     * Idempotent completion ack.
+     *
+     * A client may post its completion (Post_Stage2/Post_Stage3) after the
+     * server has already moved the task to Complete: a retry whose first
+     * checkout succeeded but whose reply was lost, or a task closed from the
+     * UI. With no active task the normal flow throws "No Active Task found"
+     * and the client loops on that error even though imaging actually
+     * succeeded. (MulticastManager used to cause this on every multicast by
+     * completing the tasks the moment udp-sender exited. It now leaves them
+     * for the client's own checkout -- see MulticastSession::complete().)
+     *
+     * If the host's most recent matching-type task is already in the Complete
+     * state and was checked in recently, reply with '##' (the success token
+     * the client waits for) and stop. Genuinely canceled tasks move to the
+     * Canceled state - not Complete - so real cancellations still fall
+     * through and error exactly as before.
+     *
+     * Must be static: it is called before TaskQueue is constructed, because
+     * the constructor (TaskingElement) echoes the "No Active Task" error and
+     * exits before checkout() can ever run.
+     *
+     * @return void
+     */
+    public static function ackIfAlreadyComplete()
+    {
+        $type = trim((string)filter_input(INPUT_POST, 'type'));
+        if (!$type) {
+            $type = trim((string)filter_input(INPUT_GET, 'type'));
+        }
+        if ($type !== 'up' && $type !== 'down') {
+            return;
+        }
+        // The token variant, for a hostless deploy: the newest Complete task
+        // with this token and MAC. Only a deploy has one ('down'). When it
+        // finds nothing the host flow below runs as it always has.
+        $token = BootToken::posted();
+        if ('' !== $token && 'down' === $type) {
+            try {
+                self::getHostItem(false, false, true);
+            } catch (\Exception $e) {
+                return;
+            }
+            $done = BootToken::completedTask(self::$requestMacs, $token);
+            if (null !== $done) {
+                self::_sendShutdownHeader($done);
+                echo '##';
+                exit;
+            }
+        }
+        try {
+            self::getHostItem(false);
+        } catch (\Exception $e) {
+            return;
+        }
+        if (!self::$Host->isValid()) {
+            return;
+        }
+        // Only pre-acknowledge when the host has NO live in-progress task.
+        // That is exactly the multicast slow-client window this guard exists
+        // for (the server already completed the task). If an active task is
+        // present (e.g. a same-day re-image of the host), bail and let the
+        // real checkout() run, or it would be skipped and the image never
+        // moved out of dev/.
+        if (self::$Host->get('task')->isValid()) {
+            return;
+        }
+        $typeIDs = ($type === 'up')
+            ? TaskType::CAPTURETASKS
+            : TaskType::DEPLOYTASKS;
+        $taskIDs = Route::getIds(
+            'task',
+            [
+                'hostID' => self::$Host->get('id'),
+                'typeID' => $typeIDs,
+                'stateID' => self::getCompleteState(),
+            ]
+        );
+        // Latest completed task wins; ids increase over time.
+        $taskID = (int)@max($taskIDs ?: [0]);
+        if ($taskID < 1) {
+            return;
+        }
+        $Task = new Task($taskID);
+        if (!$Task->isValid()) {
+            return;
+        }
+        // Asked of validDate() rather than compared to a literal. It is
+        // falsy for '', for NULL and for BOTH spellings of the zero date,
+        // which an upgraded server carries until schema step 344 has run --
+        // the reason this was two comparisons and not one.
+        $checkin = trim((string)$Task->get('checkInTime'));
+        if (!self::validDate($checkin)) {
+            return;
+        }
+        try {
+            $elapsed = self::niceDate()->getTimestamp()
+                - self::niceDate($checkin)->getTimestamp();
+        } catch (\Exception $e) {
+            return;
+        }
+        // Bound to one day so a stale prior task of the same type can't be
+        // mistaken for the one that just completed.
+        if ($elapsed < 0 || $elapsed > 86400) {
+            return;
+        }
+        self::_sendShutdownHeader($Task);
+        echo '##';
+        exit;
+    }
+    /**
+     * Send the X-FOG-Shutdown header for a completed task (#2286).
+     *
+     * FOS reads the header from the completion reply and uses it at the end
+     * of the task, unless the kernel line carries shutdownforced=1. The
+     * column is a char(1) that can hold '', '0' or '1'.
+     *
+     * An empty flag sends no header, so FOS keeps its kernel line, as with
+     * an older server. Every change an admin makes writes '0' or '1'. A task
+     * made before the server update has '' even when its line carries
+     * shutdown=1 without shutdownforced=1, and a '0' would reboot it.
+     *
+     * @param Task $Task the task that completed
+     *
+     * @return void
+     */
+    private static function _sendShutdownHeader($Task)
+    {
+        $flag = trim((string)$Task->get('shutdown'));
+        if ('' === $flag || headers_sent()) {
+            return;
+        }
+        header('X-FOG-Shutdown: ' . ($flag ? '1' : '0'));
+    }
+    /**
+     * Handles task checkin
+     *
+     * @throws Exception
+     * @return void
+     */
+    public function checkIn()
+    {
+        try {
+            /*
+             * Read before taskCheckIn() moves it. A multicast task whose
+             * state has already left the literal queued state has been
+             * through this endpoint before, which is the only per-host
+             * signal that the host is coming BACK to a session rather than
+             * arriving at it. Note getQueuedStates() is range(0, 2) and so
+             * includes the checked-in state -- "still queued" is not the
+             * question being asked here.
+             */
+            $priorState = (int)$this->Task->get('stateID');
+            $MulticastSession = null;
+            if ($this->imagingTask && $this->Task->isMulticast()) {
+                $msID = self::minId(Route::getIds('multicastsessionassociation', ['taskID' => $this->Task->get('id')], 'msID'));
+                $MulticastSession = new MulticastSession($msID);
+                if (!$MulticastSession->isValid()) {
+                    throw new \Exception(_('Invalid Multicast Session'));
+                }
+                // The hand-off (#2429): the session's master is the node the
+                // stream and the image files come from. Checked before
+                // taskCheckIn(), so a refused host keeps its state: the
+                // rejoin rule below reads that state, and would otherwise
+                // lock the host out once the master is verified and another
+                // host gets in first.
+                // Off loads nothing: the image is read only when asked.
+                if (DeployPolicy::isRequired()) {
+                    DeployPolicy::assertNodeVerified(
+                        $MulticastSession->getImage(),
+                        $this->StorageNode,
+                        true
+                    );
+                }
+            }
+            $this->Task->taskCheckIn();
+            // The firmware hold (#2457). After taskCheckIn(), so a held task
+            // stays checked in, as a queued imaging task does. A task that
+            // was already in progress (a host that rebooted mid-flash) is
+            // never held. The hold delays a start; it stops nothing.
+            if (FirmwareHold::appliesTo($this->Task)
+                && $priorState !== (int)self::getProgressState()
+            ) {
+                FirmwareHold::assertMayStart($this->Task);
+            }
+            if ($this->imagingTask) {
+                if ($this->Task->isCapture()) {
+                    $this->Task->getImage()->set('size', '')->save();
+                }
+                $method = ($this->Task->isCapture() || $this->Task->isMulticast())
+                    ? 'getMasterStorageNode'
+                    : 'getOptimalStorageNode';
+                if ($MulticastSession) {
+                    /*
+                     * A host cannot rejoin a session that is already under
+                     * way. udpcast binds a stream to a partition by nothing
+                     * but position -- the Nth receiver gets the Nth stream
+                     * -- so a host coming back part way through opens its
+                     * FIRST receiver against whichever sender is running
+                     * now, and is one or more streams out of step for the
+                     * rest of the session. Since #1743 FOS refuses the
+                     * mismatched stream by name rather than restoring it to
+                     * the wrong partition, but by then it has laid the
+                     * partition table. Refusing here costs the host
+                     * nothing: fog.checkin blocks on this answer before
+                     * fog.download touches the disk. Issue #1744.
+                     *
+                     * Both halves are required. The state alone would lock
+                     * a host out after any transient failure later in this
+                     * method, because taskCheckIn() above has already moved
+                     * it -- the client would retry forever against its own
+                     * first attempt. A client count above zero says some
+                     * host really did get through, which is what makes this
+                     * a rejoin rather than a retry.
+                     */
+                    $begun = [
+                        (int)self::getCheckedInState(),
+                        (int)self::getProgressState()
+                    ];
+                    if (in_array($priorState, $begun, true)
+                        && (int)$MulticastSession->get('clients') > 0
+                    ) {
+                        throw new \Exception(
+                            _('This host has already joined this multicast session, which is now under way. A host cannot rejoin a session in progress. Cancel the task and re-create it once the current session has finished.')
+                        );
+                    }
+                    // The client count is incremented ATOMICALLY.
+                    //
+                    // A multicast sender releases every host at once, so N
+                    // hosts check in within the same second. Reading the
+                    // count, adding one and writing it back loses an
+                    // increment on every race -- two hosts that both read
+                    // 5 both write 6 -- so the count under-reports by one
+                    // per racing pair. It is not cosmetic: the count above
+                    // is the rejoin guard (a host must not rejoin a session
+                    // that is already under way), and an under-count that
+                    // reaches 0 lets a host rejoin a running session, which
+                    // is the stream desync the guard exists to prevent
+                    // (#1744).
+                    //
+                    // The write also went through save(), which rewrites
+                    // EVERY column the object holds, so a racing pair
+                    // overwrote each other's stateID and session columns
+                    // from a stale snapshot as well.
+                    //
+                    // One statement does the increment on the server, so
+                    // the row lock serialises the racers. The sentinel
+                    // (a negative count means "not counted yet") becomes 1
+                    // on the first check-in, exactly as the read-then-write
+                    // did.
+                    $sessionID = (int)$MulticastSession->get('id');
+                    $result = self::$DB->query(
+                        'UPDATE `multicastSessions` '
+                        . 'SET `msClients` = IF(`msClients` < 0, 1, `msClients` + 1), '
+                        . '`msState` = :state '
+                        . 'WHERE `msID` = :id',
+                        [],
+                        [
+                            ':state' => self::getProgressState(),
+                            ':id' => $sessionID,
+                        ]
+                    );
+                    if (false !== $result->error) {
+                        throw new \Exception(_('Failed to update Session'));
+                    }
+                    // Read the value back so the object in this request
+                    // carries the count the server now holds, rather than
+                    // the one it read before the increment.
+                    $fresh = new MulticastSession($sessionID);
+                    if ($fresh->isValid()) {
+                        $MulticastSession->set('clients', $fresh->get('clients'));
+                    }
+                    // The host keeps its own assigned image; the task and the
+                    // session carry the image (#2213).
+                } elseif ($this->Task->isForced()) {
+                    self::$HookManager->processEvent(
+                        'TASK_GROUP',
+                        [
+                            'StorageGroup' => &$this->StorageGroup,
+                            'Host' => &self::$Host
+                        ]
+                    );
+                    $this->StorageNode = null;
+                    self::$HookManager->processEvent(
+                        'TASK_NODE',
+                        [
+                            'StorageNode' => &$this->StorageNode,
+                            'Host' => &self::$Host
+                        ]
+                    );
+                    // FOS mounted the node PXE boot chose, from `storage=`, and
+                    // never asks again. Re-picking by load here would write a
+                    // node the client does not use into the task (forums
+                    // 18310). So keep the boot node while it is valid and
+                    // enabled in the task's group, which must be one of the
+                    // image's groups. A plugin's TASK_NODE still wins. Under
+                    // Require Verified a boot node with no verified copy is
+                    // refused below, not replaced: a pick here would not
+                    // reach the client.
+                    if (!$this->StorageNode || !$this->StorageNode->isValid()) {
+                        $this->StorageNode = $this->_keptBootNode();
+                    }
+                    if (!$this->StorageNode || !$this->StorageNode->isValid()) {
+                        // The image id steers the pick to a verified node
+                        // under Require Verified (#2429); a capture takes
+                        // the master and has none to steer.
+                        $this->StorageNode = $this->Image
+                            ->getStorageGroup()
+                            ->{$method}(
+                                $this->Task->isCapture()
+                                    ? null
+                                    : (int)$this->Image->get('id')
+                            );
+                    }
+                    // The hand-off (#2429), for the boot node, a node a
+                    // plugin supplied and a node picked here alike.
+                    $this->_requireVerified();
+                } else {
+                    $this->StorageNode = self::nodeFail(
+                        new StorageNode($this->Task->get('storagenodeID')),
+                        self::$Host->get('id')
+                    );
+                    $nodeOk = $this->StorageNode instanceof StorageNode &&
+                        $this->StorageNode->isValid();
+
+                    if (!$nodeOk) {
+                        $msg = sprintf(
+                            '%s %s. %s %s.',
+                            _('The node trying to be used is currently'),
+                            _('unavailable'),
+                            _('On reboot we will try to find a new node'),
+                            _('automatically')
+                        );
+                        throw new \Exception($msg);
+                    }
+                    // The hand-off (#2429). The node is the one PXE boot
+                    // recorded, and FOS mounted that node from `storage=`,
+                    // so a check-in pick would not reach the client. An
+                    // unverified node is refused here and the host retries;
+                    // before the slot count, so a full node does not hide it.
+                    $this->_requireVerified();
+                    $totalSlots = $this->StorageNode->get('maxClients');
+                    $usedSlots = $this->StorageNode->getUsedSlotCount();
+                    $inFront = $this->Task->getInFrontOfHostCount();
+                    $groupOpenSlots = $totalSlots - $usedSlots;
+
+                    $MyLineTime = self::niceDate($this->Task->get('scheduledStartTime'));
+                    // Fallback to now if placeholder hasn't been established yet.
+                    if (!self::validDate($MyLineTime)) {
+                        $MyLineTime = self::niceDate();
+                    }
+                    $msgFormat = '%s, %s %d %s. %s %s.';
+                    // No node change here. The client mounts the node from
+                    // its PXE kernel argument `storage=`, so a host on a
+                    // full node waits for it; the overflow to a free node
+                    // happens at PXE boot (StorageGroup::getOverflowNode).
+                    if ($groupOpenSlots < 1) {
+                        $msg = sprintf(
+                            $msgFormat,
+                            _('No open slots'),
+                            _('There are'),
+                            $inFront,
+                            _('before me on this node'),
+                            _('Got in line at'),
+                            $MyLineTime->format('Y-m-d H:i:s')
+                        );
+                        throw new \Exception($msg);
+                    }
+
+                    if ($groupOpenSlots <= $inFront) {
+                        $msg = sprintf(
+                            $msgFormat,
+                            _('There are open slots'),
+                            _('but there are'),
+                            $inFront,
+                            _('before me on this node'),
+                            _('Got in line at'),
+                            $MyLineTime->format('Y-m-d H:i:s')
+                        );
+                        throw new \Exception($msg);
+                    }
+                    // A slot is free. The node's bandwidth budget may still
+                    // hold the deploy (#2506).
+                    $this->_holdForBudget($MyLineTime);
+                }
+                $this->Task
+                    ->set('storagenodeID', $this->StorageNode->get('id'));
+                // The Warn line (#2429). Here, where the task starts, so a
+                // host that waits in the queue does not write one on every
+                // poll. Every unicast deploy, a boot-token deploy included,
+                // starts through this method, and only Warn writes.
+                if (!$this->Task->isCapture() && !$this->Task->isMulticast()) {
+                    DeployPolicy::warnIfUnverified(
+                        $this->Image,
+                        $this->StorageNode,
+                        'task ' . (int)$this->Task->get('id'),
+                        $this->Task
+                    );
+                }
+            }
+            // Here rather than at the top of the method: a host waiting in
+            // the queue calls checkIn() on every poll and throws above, so a
+            // header written on entry would record one row per poll for the
+            // whole wait. This is the point the task actually starts.
+            Audit::record([
+                'type' => 'task.start',
+                'authSource' => Audit::SOURCE_ANONYMOUS,
+                'subjectType' => 'task',
+                'subjectID' => (int)$this->Task->get('id'),
+                'subjectLabel' => BootToken::label($this->Task, self::$Host),
+                'renderable' => 1
+            ]);
+            $this->Task
+                ->set('stateID', self::getProgressState())
+                ->set('checkInTime', self::niceDate()->format('Y-m-d H:i:s'));
+            if (!$this->Task->save()) {
+                Audit::markOutcome(Audit::FAILED, 'task save failed');
+                throw new \Exception(_('Failed to update Task'));
+            }
+            if (!$this->taskLog()) {
+                throw new \Exception(_('Failed to update/create task log'));
+            }
+            // HOST_CHECKIN listeners are about a host. A hostless task has
+            // none, and the empty Host would hand them nothing to read.
+            if (self::$Host->isValid()) {
+                self::$EventManager->notify(
+                    'HOST_CHECKIN',
+                    ['Host' => &self::$Host]
+                );
+            }
+            echo '##@GO';
+        } catch (DeployRefused $e) {
+            // A refused unicast deploy has not started, whatever state it
+            // came in with, and whichever check refused it: the hand-off or
+            // the forced branch's own pick. Put it back to queued. Left
+            // checked in, it would be counted in front of every later host
+            // on the node (Task::getInFrontOfHostCount()); left in progress,
+            // it would hold a slot (StorageNode::getUsedSlotCount()); and
+            // each retry would refresh it. A multicast refusal runs before
+            // taskCheckIn(), so its task was never moved.
+            if ($this->imagingTask
+                && !$this->Task->isMulticast()
+                && !$this->Task->isCapture()
+            ) {
+                $this->Task->set('stateID', self::getQueuedState())->save();
+            }
+            echo \Initiator::e($e->getMessage());
+        } catch (\Exception $e) {
+            echo \Initiator::e($e->getMessage());
+        }
+    }
+    /**
+     * The node PXE boot recorded on the task, when check-in may keep it.
+     *
+     * The rule: the task's node is valid, it is in the enablednodes of the
+     * task's own storage group, and that group is one of the image's
+     * storagegroups.
+     *
+     * @return StorageNode|null the node to keep, null when the rule fails
+     */
+    private function _keptBootNode(): ?StorageNode
+    {
+        $BootNode = new StorageNode($this->Task->get('storagenodeID'));
+        $BootGroup = new StorageGroup($this->Task->get('storagegroupID'));
+        if ($BootNode->isValid()
+            && $BootGroup->hasEnabledNode((int)$BootNode->get('id'))
+            && in_array(
+                (int)$BootGroup->get('id'),
+                array_map('intval', (array)$this->Image->get('storagegroups')),
+                true
+            )
+        ) {
+            return $BootNode;
+        }
+        return null;
+    }
+    /**
+     * Under Require Verified, refuses a node with no verified copy (#2429).
+     *
+     * FOS mounted the node from `storage=` at PXE boot, so a pick here
+     * would not reach it. Off runs no query. A capture has no copy to read.
+     * checkIn() puts a refused task back to queued.
+     *
+     * @throws DeployRefused When the copy on the task's node is not verified.
+     *
+     * @return void
+     */
+    private function _requireVerified(): void
+    {
+        if ($this->Task->isCapture() || !DeployPolicy::isRequired()) {
+            return;
+        }
+        DeployPolicy::assertNodeVerified($this->Image, $this->StorageNode);
+    }
+    /**
+     * Holds a unicast deploy until its node's bandwidth budget has room
+     * (#2506).
+     *
+     * Only with FOG_UNICAST_BUDGET_ADMISSION on, and only for a deploy: a
+     * capture writes to the node in the other direction of the link. A
+     * forced task never gets here: checkIn() handles it in its own branch,
+     * which skips the slot queue and so the budget too.
+     *
+     * The rule is MulticastManager::admit(), unchanged. The demand is this
+     * host's unicast rate. The running demands are the unicast deploys that
+     * run on the node, the multicast sessions it sends, and the deploys in
+     * line before this one, so a small later host cannot take the room an
+     * earlier, held host waits for. The setting and the host's own rate are
+     * read first: off, or no history, starts the host with nothing else
+     * read. Nothing running and nothing in front starts it before the
+     * budget, the one read that may reach the node, is read. A 0 budget is
+     * unknown, and the host starts.
+     *
+     * @param \DateTime $MyLineTime When the host got in line.
+     *
+     * @throws \Exception The waiting message, which FOS shows before it polls
+     *                    again.
+     *
+     * @return void
+     */
+    private function _holdForBudget($MyLineTime): void
+    {
+        // The setting first, so with it off nothing else is read.
+        if ((int)self::getSetting('FOG_UNICAST_BUDGET_ADMISSION') < 1
+            || !$this->Task->isDeploy()
+        ) {
+            return;
+        }
+        $hostID = (int)$this->Task->get('hostID');
+        $demand = (float)($this->_unicastRates([$hostID])[$hostID] ?? 0);
+        if ($demand <= 0) {
+            return;
+        }
+        $runningHosts = $this->StorageNode->runningDeployHostIDs();
+        $sessions = $this->_sessionDemands((int)$this->StorageNode->get('id'));
+        $inFront = $this->Task->getInFrontOfHostTasks();
+        // A capture in line takes a place in the queue, but no bandwidth in
+        // this direction.
+        $frontHosts = [];
+        foreach ($inFront as $entry) {
+            if ($entry['deploy']) {
+                $frontHosts[] = $entry['hostID'];
+            }
+        }
+        $rates = [] === $runningHosts && [] === $frontHosts
+            ? []
+            : $this->_unicastRates(array_merge($runningHosts, $frontHosts));
+        $rateOf = function ($id) use ($rates) {
+            return (float)($rates[$id] ?? 0);
+        };
+        $used = array_merge(array_map($rateOf, $runningHosts), $sessions);
+        $runningDemands = array_merge($used, array_map($rateOf, $frontHosts));
+        if ([] === $runningDemands) {
+            return;
+        }
+        $budget = $this->StorageNode->imagingBudgetMbps(
+            (string)$this->StorageNode->get('interface')
+        );
+        if (MulticastManager::admit($budget, $demand, $runningDemands, false)) {
+            return;
+        }
+        throw new \Exception(
+            sprintf(
+                _('Waiting for bandwidth on this node: budget %d Mbit/s, demand %d Mbit/s, used %d Mbit/s. There are %d before me on this node. Got in line at %s.'),
+                $budget,
+                (int)round($demand),
+                (int)round(array_sum($used)),
+                count($inFront),
+                $MyLineTime->format('Y-m-d H:i:s')
+            )
+        );
+    }
+    /**
+     * The unicast rate of each host, in Mbit/s (#2506).
+     *
+     * A seam over HostImagingRate::unicastRatesMbps(), so a test can stub
+     * the rate read.
+     *
+     * @param array $hostIDs The hosts.
+     *
+     * @return array host id => Mbit/s; a host with no history is absent.
+     */
+    protected function _unicastRates(array $hostIDs): array
+    {
+        return HostImagingRate::unicastRatesMbps($hostIDs);
+    }
+    /**
+     * The rate of each multicast session a node sends now, in Mbit/s
+     * (#2506).
+     *
+     * A seam over MulticastManager::runningDemands(), with the states its
+     * own caller passes: queued, checked in and in progress.
+     *
+     * @param int $nodeID The node id.
+     *
+     * @return array<float> One rate per running session.
+     */
+    protected function _sessionDemands(int $nodeID): array
+    {
+        return MulticastManager::runningDemands(
+            $nodeID,
+            0,
+            self::fastmerge(
+                self::getQueuedStates(),
+                (array)self::getProgressState()
+            )
+        );
+    }
+    /**
+     * Handles the email sending.
+     *
+     * @return void
+     */
+    private function _email()
+    {
+        $keys = [
+            'FOG_EMAIL_ACTION',
+            'FOG_EMAIL_ADDRESS',
+            'FOG_FROM_EMAIL'
+        ];
+        list(
+            $emailAction,
+            $emailAddress,
+            $fromEmail
+        ) = self::getSetting($keys);
+        if (!$emailAction || !$emailAddress) {
+            return;
+        }
+        if (!self::$Host->get('inventory')->isValid()) {
+            return;
+        }
+        $SnapinJob = self::$Host->get('snapinjob');
+        $find = [
+            'stateID' => self::getQueuedStates(),
+            'jobID' => $SnapinJob->get('id')
+        ];
+        $SnapinTasks = Route::getIds(
+            'snapintask',
+            $find,
+            'snapinID'
+        );
+        $SnapinNames = [];
+        if ($SnapinJob->isValid()) {
+            $find = ['id' => $SnapinTasks];
+            $SnapinNames = Route::getIds(
+                'snapin',
+                $find,
+                'name'
+            );
+        }
+        $reg = Mailer::SERVER_NAME;
+        $nodeName = Mailer::DEFAULT_NODE;
+        if ($this->StorageNode->isValid()) {
+            $nodeName = $this->StorageNode->get('name');
+        }
+        // Mailer sends through php.ini sendmail_path, the same path the
+        // FOG Settings test email uses.
+        $fromEmail = Mailer::fromAddress((string)$fromEmail, $nodeName);
+        $engineer = $this->Task->get('createdBy');
+        // A task no person created (quick registration) is recorded as the
+        // machine actor, which is not a mailbox. Keep the address such a
+        // task reached before the rename, so ${user-name} routing does not
+        // change under anyone.
+        if (Audit::MACHINE_ACTOR === $engineer) {
+            $engineer = 'fog';
+        }
+        $engineer = ucwords($engineer);
+        $primaryUser = ucwords(
+            self::$Host->get('inventory')->get('primaryUser')
+        );
+        $replaceUser = '#\$\{user-name\}#';
+        $emailAddress = preg_replace(
+            $replaceUser,
+            lcfirst($engineer),
+            $emailAddress
+        );
+        $emailAddress = preg_replace(
+            $reg,
+            $nodeName,
+            $emailAddress
+        );
+        $Inventory = self::$Host->get('inventory');
+        $mac = self::$Host->get('mac')->__toString();
+        $ImageName = $this->Task->getImage()->get('name');
+        $ImageStartTime = self::niceDate($this->Task->get('checkInTime'))->format('Y-m-d H:i:s');
+        $ImageEndTime = self::niceDate()->format('Y-m-d H:i:s');
+        $duration = self::diff($ImageStartTime, $ImageEndTime);
+        $Snapins = implode(',', (array)$SnapinNames);
+        $email = [
+            sprintf("%s:-\n", _('Machine Details')) => '',
+            sprintf("\n%s: ", _('Host Name')) => self::$Host->get('name'),
+            sprintf("\n%s: ", _('Computer Model')) => $Inventory->get('sysproduct'),
+            sprintf("\n%s: ", _('Serial Number')) => $Inventory->get('sysserial'),
+            sprintf("\n%s: ", _('MAC Address')) => $mac,
+            "\n" => '',
+            sprintf("\n%s: ", _('Image Used')) => $ImageName,
+            sprintf("\n%s: ", _('Snapin Used')) => $Snapins,
+            "\n" => '',
+            sprintf("\n%s: ", _('Imaged By')) => $engineer,
+            sprintf("\n%s: ", _('Imaged For')) => $primaryUser,
+            sprintf("\n%s: ", _('Imaging Started')) => $ImageStartTime,
+            sprintf("\n%s: ", _('Imaging Completed')) => $ImageEndTime,
+            sprintf("\n%s: ", _('Imaging Duration')) => $duration
+        ];
+        self::$HookManager->processEvent(
+            'EMAIL_ITEMS',
+            [
+                'email' => &$email,
+                'Host' => &self::$Host
+            ]
+        );
+        ob_start();
+        foreach ((array)$email as $key => &$val) {
+            printf('%s%s', $key, $val);
+            unset($key, $val);
+        }
+        $emailMe = ob_get_clean();
+        $stat = sprintf(
+            '%s - %s',
+            self::$Host->get('name'),
+            _('Image Task Completed')
+        );
+        if ($Inventory->get('other1')) {
+            Mailer::send(
+                $emailAddress,
+                sprintf(
+                    'ISSUE=%s PROJ=1',
+                    $Inventory->get('other1')
+                ),
+                $emailMe,
+                $fromEmail
+            );
+            $emailMe .= sprintf(
+                "\n%s (%s): %s",
+                _('Imaged For'),
+                _('Call'),
+                $Inventory->get('other1')
+            );
+            //$Inventory->set('other1', '')->save();
+        }
+        Mailer::send(
+            $emailAddress,
+            $stat,
+            $emailMe,
+            $fromEmail
+        );
+    }
+    /**
+     * Function moves the images from dev into root when upload
+     * tasking is finished.
+     *
+     * @throws Exception
+     * @return void
+     */
+    private function _moveUpload()
+    {
+        if (!$this->Task->isCapture()) {
+            return;
+        }
+        if (!(self::hasRequestParam('mac')
+            && is_string(self::requestParam('mac')))
+        ) {
+            return;
+        }
+        $macftp = strtolower(
+            str_replace(
+                [
+                    ':',
+                    '-',
+                    '.'
+                ],
+                '',
+                basename(self::requestParam('mac'))
+            )
+        );
+        $src = sprintf(
+            '%s/dev/%s',
+            $this->StorageNode->get('ftppath'),
+            $macftp
+        );
+        $dest = sprintf(
+            '%s/%s',
+            $this->StorageNode->get('ftppath'),
+            $this->Image->get('path')
+        );
+        self::$FOGSSH->username = $this->StorageNode->get('user');
+        self::$FOGSSH->password = $this->StorageNode->get('pass');
+        self::$FOGSSH->host = $this->StorageNode->get('ip');
+        // The node's own ssh port, not only FOG_SSH_PORT (forum 18303).
+        if (!self::$FOGSSH->connect('', $this->StorageNode->sshPort())) {
+            throw new \Exception(_('Unable to connect to ssh during move upload'));
+        }
+        // Move any existing image aside instead of deleting it up front. If the
+        // rename below fails we can put it back, rather than having destroyed
+        // the previous image for a capture that never landed.
+        $backup = sprintf('%s.movetmp', $dest);
+        $moved = false;
+        if (self::$FOGSSH->exists($dest)) {
+            self::$FOGSSH->delete($backup);
+            if (!self::$FOGSSH->sftp_rename($dest, $backup)) {
+                self::$FOGSSH->disconnect();
+                throw new \Exception(
+                    sprintf(
+                        '%s: %s',
+                        _('Unable to move the existing image aside'),
+                        $dest
+                    )
+                );
+            }
+            $moved = true;
+        }
+        if (!self::$FOGSSH->sftp_rename($src, $dest)) {
+            if ($moved) {
+                self::$FOGSSH->sftp_rename($backup, $dest);
+            }
+            self::$FOGSSH->disconnect();
+            throw new \Exception(
+                sprintf(
+                    '%s: %s -> %s. %s',
+                    _('Unable to move the captured image into place'),
+                    $src,
+                    $dest,
+                    _('Check the capture folder is owned by and writable to the storage node user')
+                )
+            );
+        }
+        if ($moved && !self::$FOGSSH->delete($backup)) {
+            // Deliberately NOT fatal. By this line the rename above has
+            // already put the captured image at its final path -- the capture
+            // succeeded, and all that is left is removing the previous copy.
+            // Failing the task for that trades a stale directory (disk, which
+            // an admin can reclaim) for a task stuck short of Complete after a
+            // good capture (an hour of imaging, which nobody can reclaim).
+            //
+            // It is not silent either: the run is marked PARTIAL, so the audit
+            // trail names the leftover and says the capture itself was fine.
+            // The likeliest cause is ownership -- .movetmp inherits the
+            // permissions of whatever it was renamed from, and a root-owned
+            // directory cannot be emptied by the storage node's user.
+            Audit::markOutcome(
+                Audit::PARTIAL,
+                sprintf(
+                    '%s: %s',
+                    // Untranslated: the Audit Log shows this text as stored
+                    // (ADR 0021).
+                    'Image captured; previous copy needs manual removal',
+                    $backup
+                )
+            );
+        }
+        self::$FOGSSH->sftp_chmod($dest, 0775);
+        // Sector size, read out of the image's own sfdisk dump while the
+        // session to the node is still open.
+        //
+        // FOS wrote it there at capture and has refused a cross-sector-size
+        // deploy off the same line since ADR-0005 -- the server simply never
+        // looked. Reading it here rather than having FOS post it means no init
+        // release is needed for the server to know something already on disk.
+        //
+        // Candidate order matches validateImageSectorSize() in funcs.sh
+        // exactly: minimum, then partitions, then the legacy original name.
+        // Two readers of one fact have to agree on WHICH file, or they can
+        // disagree about one image.
+        //
+        // Disk 1 only. A multi-disk capture could in principle mix sector
+        // sizes across disks and one column cannot say so; FOS still checks
+        // every disk at deploy, which is where the refusal actually lives.
+        // This is for showing an operator what they have, not for deciding.
+        $sectorSize = 0;
+        foreach (
+            [
+                'minimum.partitions',
+                'partitions',
+                'original.partitions'
+            ] as $suffix
+        ) {
+            $dump = self::$FOGSSH->readFile(
+                sprintf('%s/d1.%s', $dest, $suffix)
+            );
+            if ('' === $dump) {
+                continue;
+            }
+            $sectorSize = Image::parseSectorSize($dump);
+            if ($sectorSize > 0) {
+                break;
+            }
+        }
+        if ($sectorSize > 0) {
+            $this->Image->set('sectorsize', $sectorSize);
+        }
+        // Measured on the node, over the session already open. This used to
+        // happen only for format 1 (partimage), and with a local
+        // getFilesize() the node may not share. So every other capture showed
+        // "0 iB" on the server until the next FOGImageSize pass, up to
+        // IMAGESIZESLEEPTIME (3600s) later. Refs #1814.
+        $this->Image->set('srvsize', self::$FOGSSH->size($dest));
+        self::$FOGSSH->disconnect();
+        if ($this->Image->get('format') == 1) {
+            $this->Image->set('format', 0);
+        }
+        // Stamp the image with the architecture of the machine that made it.
+        //
+        // An image cannot discover its own architecture, and does not have
+        // to: a capture requires the host to PXE boot, and IpxeBootMenu records
+        // hostArch on that same boot before FOS even loads. So by the time
+        // this runs the capturing host's architecture is already known and
+        // this is a copy, not an inference -- no FOS change and no new
+        // endpoint were needed for it.
+        //
+        // Guarded rather than assumed. A host that somehow reaches here with
+        // no recorded architecture leaves the image NULL, which
+        // Architecture::canRun() reads as "allow" -- the same state every
+        // image captured before schema step 370 is already in.
+        //
+        // The id copies straight across (schema step 372): both sides point
+        // at the same `architectures` row, so there is nothing to normalize
+        // here any more and no way for the two to spell it differently.
+        $capturedArchID = (int)self::$Host->get('archID');
+        if ($capturedArchID > 0) {
+            $this->Image->set('archID', $capturedArchID);
+        }
+        // #2429: a capture is a new generation of the image. The manifest and
+        // the verifications of the older generations describe files that are
+        // gone, so the manifests go. The verifications stay as they are: a
+        // verified or failed row of an older generation reads as Stale
+        // (ImageIntegrity::derive()), and the next FOGImageVerify pass
+        // replaces it. The image row is saved first: the generation is what
+        // ties a manifest to a capture.
+        $generation = (int)$this->Image->get('generation') + 1;
+        $this->Image->set('generation', $generation);
+        $this->Image
+            ->set(
+                'deployed',
+                self::niceDate()->format('Y-m-d H:i:s')
+            )->save();
+        // Deliberately NOT fatal, for the reason of the previous copy above:
+        // the capture has landed. A failure here is marked PARTIAL.
+        try {
+            $imageID = (int)$this->Image->get('id');
+            (new ImageManifestFileManager())->purgeOlder($imageID, $generation);
+        } catch (\Throwable $e) {
+            Audit::markOutcome(
+                Audit::PARTIAL,
+                sprintf(
+                    '%s: %s',
+                    // Untranslated, as above.
+                    'Image captured; the integrity records were not reset',
+                    $e->getMessage()
+                )
+            );
+        }
+        // IMAGEVERIFYREPAIR (#2429): the new master is the source of every
+        // replica, and with the setting on the replicator holds the image
+        // until the master verifies. Marking the node the capture wrote to
+        // as due makes its 60 second look build the manifest and verify the
+        // master within about a minute, not at the next full pass (up to an
+        // hour). Second reason: an HTTPS deploy needs a verified manifest of
+        // the image's current generation (ADR 0046), and a capture makes a
+        // new one. When the capture node serves HTTPS, mark it due too, so
+        // a deploy does not fall back to NFS with no integrity check until
+        // the full pass. Both off: nothing here. Not fatal either: the
+        // capture has landed, and the full pass still verifies it.
+        if ((int)self::getSetting('IMAGEVERIFYREPAIR') > 0
+            || 1 === (int)$this->StorageNode->get('serveHttps')
+        ) {
+            try {
+                (new ImageVerificationManager())->markDue(
+                    (int)$this->Image->get('id'),
+                    (int)$this->StorageNode->get('id')
+                );
+            } catch (\Throwable $e) {
+                Audit::markOutcome(
+                    Audit::PARTIAL,
+                    sprintf(
+                        '%s: %s',
+                        // Untranslated, as above.
+                        'Image captured; the capture node was not marked for verification',
+                        $e->getMessage()
+                    )
+                );
+            }
+        }
+    }
+    /**
+     * Handles task checkout
+     *
+     * @throws Exception
+     * @return void
+     */
+    public function checkout()
+    {
+        self::randWait();
+        if ($this->Task->isSnapinTasking()) {
+            die('##');
+        }
+        try {
+            Audit::record([
+                'type' => 'task.complete',
+                'authSource' => Audit::SOURCE_ANONYMOUS,
+                'subjectType' => 'task',
+                'subjectID' => (int)$this->Task->get('id'),
+                'subjectLabel' => BootToken::label($this->Task, self::$Host),
+                'renderable' => 1
+            ]);
+            // FOS calls this in a loop until the answer is exactly '##'
+            // (fog.imgcomplete), so a throw anywhere below runs this method
+            // again. The order is what makes that safe (#2458): checks first,
+            // then the commit (the host update and the task save), then the
+            // one step a capture cannot repeat, then the steps that run once
+            // and whose failure only gets logged. Nothing that a retry would
+            // repeat runs before the commit.
+            //
+            // A hostless task (an unregistered machine, found by its boot
+            // token) has no host row. Every write to the host below is
+            // skipped for it: there is nothing to reset, stamp or update,
+            // and self::$Host is an empty Host.
+            $hostless = $this->Task->isHostless();
+            if (!$hostless && !self::$Host->isValid()) {
+                // NOT '##'. That string is what FOS reads as success, and
+                // it was thrown here -- so the catch below echoed it
+                // verbatim and FOS moved on satisfied, while the task was
+                // never saved and the host was never updated. A
+                // completion that did not happen must not be reported as
+                // one.
+                throw new \Exception(
+                    _('Host is not valid; the task cannot be completed')
+                );
+            }
+            $updateFields = [];
+            if (!$hostless) {
+                self::$Host
+                    ->set('pub_key', '')
+                    ->set('sec_tok', '')
+                    // Clearing sec_tok without the grace token would leave a
+                    // secret behind that nothing can use but that still sits
+                    // in the database.
+                    ->set('prev_sec_tok', '')
+                    // The vouch belonged to the key just cleared. After a
+                    // deploy the next first handshake earns it back
+                    // (FOGPage::authorize()).
+                    ->set('sec_vouched', 0)
+                    // On completetion reset token and lock
+                    ->set('token', self::createSecToken())
+                    ->set('tokenlock', false)
+                    ->set('tokenlocktime', 0);
+                $updateFields = [
+                    'pub_key' => self::$Host->get('pub_key'),
+                    'sec_tok' => self::$Host->get('sec_tok'),
+                    'prev_sec_tok' => self::$Host->get('prev_sec_tok'),
+                    'sec_vouched' => self::$Host->get('sec_vouched'),
+                    'token' => self::$Host->get('token'),
+                    'tokenlock' => self::$Host->get('tokenlock'),
+                    'tokenlocktime' => self::$Host->get('tokenlocktime')
+                ];
+            }
+            $isDeploy = $this->Task->isDeploy();
+            $deployedAt = '';
+            if ($isDeploy) {
+                $deployedAt = self::niceDate()->format('Y-m-d H:i:s');
+                if (!$hostless) {
+                    self::$Host->set('deployed', $deployedAt);
+                    $updateFields['deployed'] = self::$Host->get('deployed');
+                }
+            }
+            // What the task was, so a capture whose upload cannot be moved
+            // can be put back below.
+            $previousState = $this->Task->get('stateID');
+            $previousPct = $this->Task->get('pct');
+            $previousPercent = $this->Task->get('percent');
+            $this->Task
+                ->set('pct', 100)
+                ->set('percent', 100)
+                ->set('stateID', self::getCompleteState());
+            // The commit. Nothing that a retry would repeat has run, so a
+            // throw from here to the end of this block leaves FOS to try
+            // again from a clean start.
+            if (!$hostless) {
+                $updatedHost = (new HostManager())->update(
+                    ['id' => self::$Host->get('id')],
+                    '',
+                    $updateFields
+                );
+                if (!$updatedHost) {
+                    throw new \Exception(_('Failed to update host'));
+                }
+            }
+            if (!$this->Task->save()) {
+                throw new \Exception(_('Failed to update Task'));
+            }
+            // A capture moves its upload only now: the move cannot be run
+            // twice (the retry would find dev/<mac> gone, push the image
+            // just captured aside and fail on every try). If it fails, the
+            // task goes back to what it was and FOS gets the error, so the
+            // retry finds an active task with nothing else done. A task left
+            // Complete with the image still in dev/ would lose the capture.
+            if (!$isDeploy && $this->Task->isCapture()) {
+                try {
+                    $this->_moveUpload();
+                } catch (\Throwable $e) {
+                    $this->Task
+                        ->set('pct', $previousPct)
+                        ->set('percent', $previousPercent)
+                        ->set('stateID', $previousState);
+                    $restoreError = '';
+                    try {
+                        if (!$this->Task->save()) {
+                            $restoreError = _('Failed to update Task');
+                        }
+                    } catch (\Throwable $saveError) {
+                        $restoreError = $saveError->getMessage();
+                    }
+                    if ('' !== $restoreError) {
+                        // The task stays Complete, so the next try of FOS
+                        // reaches ackIfAlreadyComplete() and is answered
+                        // '##' while the upload is still in dev/. That cannot
+                        // be prevented when the database refuses the write,
+                        // but it must not be silent: name both failures.
+                        $msg = sprintf(
+                            _('The captured image is still in the dev folder and the task could not be put back (move failed: %s; task save failed: %s)'),
+                            $e->getMessage(),
+                            $restoreError
+                        );
+                        // The outer catch marks the run FAILED with $msg.
+                        self::logFault($msg);
+                        throw new \Exception($msg, 0, $e);
+                    }
+                    throw $e;
+                }
+            }
+            // From here the task is Complete and FOS gets '##' whatever
+            // happens. Each step runs once. A failure is logged and marks the
+            // run PARTIAL (see _afterCommit()); throwing would make FOS
+            // retry a task that has no active state left.
+            // Add a step here the same way.
+            if ($this->Task->isMulticast()) {
+                $this->_afterCommit(
+                    _('Task completed; the multicast client count was not updated'),
+                    function () {
+                        $MCTask = (new MulticastSessionAssociation())
+                            ->set(
+                                'taskID',
+                                $this->Task->get('id')
+                            )->load('taskID');
+                        $MulticastSession = $MCTask->getMulticastSession();
+                        // The manager closes a session as soon as udp-sender
+                        // exits and leaves this task and its association row
+                        // for us (see MulticastSession::complete()). The
+                        // session no longer counts clients, so release the
+                        // row instead. A missing session is left alone:
+                        // save() on it would insert an empty row.
+                        if ($MulticastSession->isValid()
+                            && $MulticastSession->get('stateID') == self::getCompleteState()
+                        ) {
+                            $MCTask->destroy();
+                        } elseif ($MulticastSession->isValid()) {
+                            // The decrement CLAMPS AT ZERO.
+                            //
+                            // It used to reuse the increment path's sentinel
+                            // rule ("below zero means not counted yet, so
+                            // make it 1"), but on this path the meaning is
+                            // the opposite: a count of 0 means the session
+                            // is drained, and one more host leaving takes it
+                            // to -1, which the NEXT leaving host then reads
+                            // as the sentinel and resets to 1. A drained
+                            // session therefore reports one live client for
+                            // ever.
+                            //
+                            // That matters: MulticastTask::getSessClients()
+                            // is "clients == 0", so it never becomes true,
+                            // isNamedSessionFinished() never fires, and the
+                            // daemon never closes the session out -- it sits
+                            // in the Active Multicast Tasks grid as live.
+                            //
+                            // The decrement is done in one statement for the
+                            // same reason the increment is: every host
+                            // finishing at once would otherwise lose
+                            // decrements to the race and the count would
+                            // never reach 0.
+                            $sessionID = (int)$MulticastSession->get('id');
+                            $result = self::$DB->query(
+                                'UPDATE `multicastSessions` '
+                                . 'SET `msClients` = GREATEST(`msClients` - 1, 0) '
+                                . 'WHERE `msID` = :id',
+                                [],
+                                [':id' => $sessionID]
+                            );
+                            if (false === $result->error) {
+                                $fresh = new MulticastSession($sessionID);
+                                if ($fresh->isValid()) {
+                                    $MulticastSession->set(
+                                        'clients',
+                                        $fresh->get('clients')
+                                    );
+                                }
+                            }
+                        }
+                    }
+                );
+            }
+            if ($isDeploy) {
+                // images.imageLastDeploy had a field mapping on the Image
+                // model and no writer anywhere -- measured at 3 of 29 images
+                // carrying a value on a live install. It matters more now
+                // that imagingLog is gone (ADR 0022 decision 3), because it
+                // is the column a reader reaches for to answer "when did
+                // this image last go out". Written beside the host's own
+                // last-deploy stamp, from the same moment.
+                if ($this->imagingTask
+                    && $this->Image
+                    && $this->Image->isValid()
+                ) {
+                    $this->_afterCommit(
+                        _('Task completed; the image deploy time was not updated'),
+                        function () use ($deployedAt) {
+                            $this->Image
+                                ->set('deployed', $deployedAt)
+                                ->save();
+                        }
+                    );
+                }
+                // The join cooldown belongs to the machine that was just
+                // overwritten. Without this, a host renamed and then
+                // reimaged waits out the old attempt before it joins.
+                // The software results also belong to the machine that was
+                // just overwritten. The agent decides what to install from
+                // the package manager, not from these rows, so nothing
+                // reinstalls because of this. Until the agent's first report,
+                // the host's Software tab shows no last result and its
+                // Software Status tab is empty (forum 18340).
+                // Both are about a host, and _email() reads its inventory.
+                if (!$hostless) {
+                    $this->_afterCommit(
+                        _('Task completed; the join attempt was not cleared'),
+                        function () {
+                            DirectoryJoin::forgetAttempt(self::$Host);
+                        }
+                    );
+                    $this->_afterCommit(
+                        _('Task completed; the software results were not cleared'),
+                        function () {
+                            Route::deletemass(
+                                'softwarestatus',
+                                ['hostID' => self::$Host->get('id')]
+                            );
+                        }
+                    );
+                    $this->_afterCommit(
+                        _('Task completed; the completion email was not sent'),
+                        function () {
+                            $this->_email();
+                        }
+                    );
+                }
+            }
+            // The imaging speed history (#2391). A deploy with a host and a
+            // rate that has a unit writes one row. It runs once, after the
+            // commit, so a FOS retry cannot write a second row.
+            $this->_afterCommit(
+                _('Task completed; the imaging rate was not recorded'),
+                function () {
+                    HostImagingRate::record($this->Task);
+                }
+            );
+            // A listener of this event is about a host; a hostless task has
+            // none to hand it.
+            if (self::$Host->isValid()) {
+                $this->_afterCommit(
+                    _('Task completed; a HOST_TASKING_COMPLETE listener failed'),
+                    function () {
+                        self::$HookManager->processEvent(
+                            'HOST_TASKING_COMPLETE',
+                            [
+                                'Host' => &self::$Host,
+                                'Task' => &$this->Task
+                            ]
+                        );
+                    }
+                );
+            }
+            // A wget-less U-Boot board's file has to go the moment the task
+            // it describes is gone, not at the next reconcile cycle -- a
+            // board that reboots itself right after finishing (shutdown=1)
+            // must not re-fetch the same, now-finished task.
+            $this->_afterCommit(
+                _('Task completed; the U-Boot TFTP file was not removed'),
+                function () {
+                    UbootTftpSync::remove(self::$Host);
+                }
+            );
+            // The task is already Complete, so a log row that did not write
+            // is a failure to log, not a failed task.
+            $this->_afterCommit(
+                _('Task completed; the task log row was not written'),
+                function () {
+                    if (!$this->taskLog()) {
+                        throw new \Exception(_('Failed to update task log'));
+                    }
+                }
+            );
+            $this->_afterCommit(
+                _('Task completed; the imaging notification was not sent'),
+                function () {
+                    $this->_notifyImagingOutcome();
+                }
+            );
+            self::_sendShutdownHeader($this->Task);
+            echo '##';
+        } catch (\Exception $e) {
+            // Imaging ran but FOG could not finish recording it -- the host
+            // is not valid, the host update or the task save failed, or a
+            // capture's upload could not be moved. The task is left short of
+            // Complete and FOS is told, but until now nobody watching
+            // notifications was. See #1202. A step after the commit never
+            // reaches this: see _afterCommit().
+            Audit::markOutcome(Audit::FAILED, (string)$e->getMessage());
+            $this->_notifyImagingOutcome($e->getMessage());
+            echo $e->getMessage();
+        }
+    }
+    /**
+     * Runs one step of checkout() that comes after the commit.
+     *
+     * The task is Complete by then, so a throw would make FOS retry a task
+     * with no active state, and would repeat the steps that already ran
+     * (#2458). A failure goes to the audit row, marked PARTIAL, and to the
+     * fault log. Audit::markOutcome() keeps the text of the FIRST failure
+     * when several steps fail: later ones reach only the fault log.
+     *
+     * @param string   $what what did not finish, as a whole phrase
+     * @param callable $step the step
+     *
+     * @return void
+     */
+    private function _afterCommit(string $what, callable $step): void
+    {
+        try {
+            $step();
+        } catch (\Throwable $e) {
+            $msg = sprintf('%s: %s', $what, $e->getMessage());
+            Audit::markOutcome(Audit::PARTIAL, $msg);
+            self::logFault($msg);
+        }
+    }
+    /**
+     * Notifies listeners that an imaging task finished, or did not.
+     *
+     * Three things were wrong here before #1202.
+     *
+     * `HOST_IMAGEUP_COMPLETE` was never fired by anything, on any server,
+     * ever, despite all three bundled notification plugins registering a
+     * listener for it. Captures announced themselves as `HOST_IMAGE_COMPLETE`
+     * -- the deploy name -- so "an image finished uploading" and "a machine
+     * finished being imaged" were indistinguishable to anything listening.
+     * The two names exist precisely to tell those apart.
+     *
+     * The notification also fired for tasks that are not imaging at all. This
+     * method is reached from Post_Wipe.php as well as Post_Stage2/3.php, so
+     * wiping a disk sent "This host has finished imaging."
+     *
+     * And the payload was the host's name and nothing else, which is why every
+     * bundled listener can only say "this host has finished imaging" without
+     * naming the image. The existing `HostName` key is kept exactly as it was
+     * -- it is the only key any current listener reads, in core, in the
+     * bundled plugins and in whatever third-party plugins exist -- and the
+     * rest is added alongside it.
+     *
+     * @param string $reason Empty on success; the failure text otherwise.
+     *
+     * @return void
+     */
+    private function _notifyImagingOutcome($reason = '')
+    {
+        if (!$this->imagingTask) {
+            return;
+        }
+        $data = [
+            // "<MAC> (unregistered)" for a hostless task: it has no host name.
+            'HostName' => BootToken::label($this->Task, self::$Host),
+            'Host' => self::$Host,
+            'Task' => $this->Task,
+            'Image' => $this->Image,
+            'ImageName' => (
+                $this->Image && $this->Image->isValid() ?
+                $this->Image->get('name') :
+                ''
+            ),
+            'TaskType' => $this->Task->getTaskTypeText()
+        ];
+        if ('' !== (string) $reason) {
+            $data['Reason'] = (string) $reason;
+            self::$EventManager->notify('HOST_IMAGE_FAIL', $data);
+            return;
+        }
+        self::$EventManager->notify(
+            $this->Task->isCapture() ?
+            'HOST_IMAGEUP_COMPLETE' :
+            'HOST_IMAGE_COMPLETE',
+            $data
+        );
+    }
+}

@@ -1,0 +1,2126 @@
+#!/bin/bash
+#
+# Author: Steven Shiau <steven _at_ clonezilla org>
+# License: GPL 
+# Description:
+# This is only for "disk to disk" or "partition to partition" clone.
+
+# For Partimage, it is important to run partimage in save mode with volume=0
+# so that we can send the data to stdout
+# This is the basic idea for partimage:
+# (partimage -z0 -o -d --volume=0 -B gui=no save /dev/hda1 stdout |
+#  partimage -M -f3 -b restore /dev/hdc1 stdin)
+# Similar idea for ntfsclone and dd.
+# While partclone has a better function, i.e. option "-b" allows to do local
+# partition to partition clone without having piping.
+# //NOTE// For nuttcp, both control port (-P) and data port (-p) have to be assigned when multiple nuttcp need to be run simultaneously. Otherwise the default ports will be busy.
+ocs="$(basename $0)"
+VOL_ZERO="0"
+#create image volumes with a size of X, 
+# ignore the MBR by using -M, we will ignore the error caused by devfs style
+# in /proc/partitions
+DEFAULT_STDOUT_PARTIMAGE_SAVE_OPT="-M -z0 -o -d -b -c -B gui=no --volume=$VOL_ZERO"
+DEFAULT_STDIN_PARTIMAGE_RESTORE_OPT="-M -f3 -b"
+# Default to do 2nd confirm. If it's "no", by default we will run without 2nd confirmation.
+onthefly_2nd_confirm="yes"
+# Default not to create and inspect the checksum for files in the dev.
+chksum_for_files_in_dev="no"
+# Default not to play sound when job is done.
+ocs_play_sound="no"
+# Default not to remove the ntfs volume dirty flag in source before cloning
+rm_src_ntfs_vol_dirty_flag="no"
+# Default to remove the ntfs volume dirty flag after it's restored on destination
+rm_dest_ntfs_vol_dirty_flag="yes"
+rm_ntfs_vol_dirty_flag="$rm_src_ntfs_vol_dirty_flag"
+# By default the prevous partclone and ONTHEFLY_NET_PIPE service will be killed
+keep_netpipe="no"
+# Default to run ocs-update-initrd to update the initramfs of restored OS
+do_update_initrd="yes"
+#
+d2d_psuedo_img="d2d-pseudo"
+# By default we do not enable read/write direct IO for Partclone
+enable_dio="no"
+# Default not to use ocs alias block device name
+use_ocs_alias_blkdev="no"
+# By default enable hybrid read-only armour for source device(s)
+source_dev_armour="${source_dev_armour:-enable}"
+# Put Clonezilla related log files to Clonezilla live USB drive or not.
+put_log_usb=""
+# Default not to use reverse connection
+reverse_connection="no"
+export reverse_connection
+# Default timeout in seconds for reverse connection retries (0 means wait forever)
+reverse_connection_timeout="0"
+export reverse_connection_timeout
+# Default interval in seconds between connection retries
+reverse_connection_retry_interval="3"
+export reverse_connection_retry_interval
+
+# Load DRBL setting and functions
+DRBL_SCRIPT_PATH="${DRBL_SCRIPT_PATH:-/usr/share/drbl}"
+
+. $DRBL_SCRIPT_PATH/sbin/drbl-conf-functions
+. /etc/drbl/drbl-ocs.conf
+. $DRBL_SCRIPT_PATH/sbin/ocs-functions
+
+# Load the config in ocs-live.conf. This is specially for Clonezilla live. It will overwrite some settings of /etc/drbl/drbl-ocs.conf, such as $DIA...
+[ -e "/etc/ocs/ocs-live.conf" ] && . /etc/ocs/ocs-live.conf
+
+# Local functions:
+# check if the user input /dev/hda, /dev/hdb...
+check_input_param() {
+  # return code 3 = disk, return code 5 = partition
+  local input_srcs="$*"
+  local recode=0
+  local i
+  local disk_cnt=0
+  local part_cnt=0
+  local unknown_cnt=0
+  for i in $input_srcs; do
+    if is_supported_dev "$i"; then
+      if is_partition "$i"; then
+        part_cnt=$((part_cnt + 1))
+      elif is_whole_disk "$i"; then
+        disk_cnt=$((disk_cnt + 1))
+      fi
+    else
+      echo "\"$i\" $msg_is_unknown_HD" | tee --append ${OCS_LOGFILE}
+      unknown_cnt=$((unknown_cnt + 1))
+    fi
+  done
+
+  if [ "$unknown_cnt" -gt 0 ]; then
+    echo "$msg_program_stop"
+    echo -n "$msg_press_enter_to_continue"
+    read
+    exit 1
+  fi
+
+  if [ "$disk_cnt" -gt 0 -a "$part_cnt" -gt 0 ]; then
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+    echo "Mixed disk and partition are not supported: $input_srcs" | tee --append ${OCS_LOGFILE}
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    echo "$msg_program_stop"
+    echo -n "$msg_press_enter_to_continue"
+    read
+    exit 1
+  fi
+
+  if [ "$disk_cnt" -gt 0 ]; then
+    recode=3
+  elif [ "$part_cnt" -gt 0 ]; then
+    recode=5
+  fi
+  return $recode
+} # end of check_input_param
+#
+kill_clone_prog_nc_process() {
+  local i
+  echo "Terminate partimage and $NC_CMD processs if they exist..." | tee --append ${OCS_LOGFILE}
+  for i in partclone partimage ntfsclone dd nc netcat nuttcp; do
+    echo "pkill -u root $i"  && pkill -u root $i
+  done
+} # end of kill_clone_prog_nc_process
+#
+confirm_do_it_in_target_dev() {
+  local DEV_MODEL machine_name
+  if [ "$mode" = "local" -o "$STATUS" = "clone_client" ]; then
+    if [ "$source_type" = "partition" ]; then
+      get_dev_model_shown "$tgt_dev"
+    else
+      # From target_hd, we can get the partitions list
+      # We need the partition table to conver the selected HD to partitions.
+      tgt_parts=""
+      for idisk in $target_hd; do
+        BACKUP_DEVS=""
+        echo "Searching for data partition(s)..." | tee --append ${OCS_LOGFILE}
+        get_known_partition_proc_format $idisk data
+        tgt_parts="$tgt_parts $BACKUP_DEVS"
+      done
+      # get_dev_model_shown will give $dev_model_shown
+      get_dev_model_shown "$target_hd $tgt_parts"
+    fi
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+    echo "$msg_uppercase_Warning!!! $msg_uppercase_Warning!!! $msg_uppercase_Warning!!!"
+    echo "$msg_uppercase_Warning! $msg_all_data_in_dev_will_be_overwritten: $tgt_dev" | tee --append ${OCS_LOGFILE}
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    echo $msg_delimiter_star_line | tee --append ${OCS_LOGFILE}
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+    echo -e "$dev_model_shown" | tee --append ${OCS_LOGFILE}
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    echo $msg_delimiter_star_line | tee --append ${OCS_LOGFILE}
+
+    if [ "$ocs_batch_mode" != "on" ]; then
+      confirm_continue_no_default_answer "clean_tmp_dirs"
+      echo $msg_delimiter_star_line
+      # 2nd confirmation
+      if [ "$onthefly_2nd_confirm" = "yes" ]; then
+        [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+        echo "$msg_let_me_ask_you_again."
+        echo "$msg_uppercase_Warning!!! $msg_uppercase_Warning!!! $msg_uppercase_Warning!!!"
+        echo "$msg_uppercase_Warning! $msg_all_data_in_dev_will_be_overwritten: $tgt_dev" | tee --append ${OCS_LOGFILE}
+        [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+        echo $msg_delimiter_star_line | tee --append ${OCS_LOGFILE}
+        [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+        echo -e "$dev_model_shown" | tee --append ${OCS_LOGFILE}
+        [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+        echo $msg_delimiter_star_line | tee --append ${OCS_LOGFILE}
+        confirm_continue_no_default_answer "clean_tmp_dirs"
+      fi
+    fi
+  fi
+} # end of confirm_do_it_in_target_dev
+#
+prepare_src_dev_pseudo_img() {
+  local save_psuedo_img_cmd save_mode gen_chksum_opt 
+  if [ "$chksum_for_files_in_dev" = "yes" ]; then
+    gen_chksum_opt="-gmf"
+  fi
+  case $source_type in
+    disk)      save_mode="savedisk" ;;
+    partition) save_mode="saveparts" ;;
+  esac
+  save_psuedo_img_cmd="LC_ALL=C ocs-sr --ocsroot $hd_src_tmp -luks no -sfsck -sfs -nogui -q2 --batch -j2 -scs -senc -p true $gen_chksum_opt $save_mode $d2d_psuedo_img $src_dev"
+  echo "Saving the source device as a pseudo image. Running:"
+  echo "$save_psuedo_img_cmd"
+  eval $save_psuedo_img_cmd
+  if [ "$STATUS" = "clone_server" ]; then
+    # Keep the source type, device and other info otherwise when destination is different, it will be changed
+    cat <<-ONTHEFLY_LOCAL_END > $hd_src_tmp/$d2d_psuedo_img/ocs-onthefly-param.info
+opt_for_ocs_sr_restore_assigned_from_src="$opt_for_ocs_sr_restore_this_run"
+
+ONTHEFLY_LOCAL_END
+  fi
+  (cd $hd_src_tmp
+   tar -czf $d2d_psuedo_img.tgz $d2d_psuedo_img/*
+  )
+} # end of prepare_src_dev_pseudo_img
+#
+prepare_network_clone_dev_info() {
+  # This function is for server and client both. It depends on $STATUS is clone_server or clone_client
+  local DEV VG UUID LOGV
+  local part_in_hd swap_in_hd extended_pt_in_hd t_swpname
+  local run_cmd rc
+  #
+  if [ -e "$ocs_nuttcp_log" ]; then
+    ocs_log_rotate $ocs_nuttcp_log
+  fi
+  if [ "$STATUS" = "clone_server" ]; then
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+    echo "$msg_this_is_for_source_machine." | tee --append ${OCS_LOGFILE}
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    echo "source_type=$source_type" > $hd_src_tmp/target_type.ocs_onthefly
+    # If it's partition to partition over net, we should let client know the file system to be cloned.
+    if [ "$source_type" = "partition" ]; then
+        for i in $src_dev; do
+	  part_fs="$(grep -Ew "/dev/$i" $src_pt_info | awk -F" " '{print $2}')"
+          source_part_fs="$source_part_fs $part_fs"
+	done
+	echo "source_part_fs=\"$source_part_fs\"" >> $hd_src_tmp/target_type.ocs_onthefly
+    fi
+    if [ "$reverse_connection" = "yes" ]; then
+      case $ONTHEFLY_NET_PIPE in
+        netcat) run_cmd="cat $hd_src_tmp/target_type.ocs_onthefly | $NC_CMD $NC_QUIT_OPT $NC_CLIENT_EXTRA_OPT $SOURCE_IP $NC_PORT" ;;
+        nuttcp) run_cmd="cat $hd_src_tmp/target_type.ocs_onthefly | $NC_CMD -r -s $NUTTCP_CLI_EXTRA_OPT -P $NC_PORT -p $((NC_PORT + 1)) $SOURCE_IP 2>>$ocs_nuttcp_log" ;;
+      esac
+    else
+      case $ONTHEFLY_NET_PIPE in
+        netcat) run_cmd="cat $hd_src_tmp/target_type.ocs_onthefly | $NC_CMD -l $NC_LOCAL_PORT_OPT $NC_PORT &" ;;
+        nuttcp) run_cmd="cat $hd_src_tmp/target_type.ocs_onthefly | $NC_CMD -1 -s --nofork $NUTTCP_SRV_EXTRA_OPT -P $NC_PORT -p $((NC_PORT + 1)) &" ;;
+      esac
+    fi
+    local retry_cnt=0
+    local max_retries="$reverse_connection_timeout"
+    if [ "$reverse_connection" = "yes" ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+      echo -n "$msg_waiting_for_dest_to_listen $NC_PORT." | tee --append ${OCS_LOGFILE}
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    else
+      echo "Running: $run_cmd" | tee --append ${OCS_LOGFILE}
+    fi
+    while [ "$max_retries" -eq 0 ] || [ "$retry_cnt" -lt "$max_retries" ]; do
+      if [ "$reverse_connection" = "yes" ]; then
+        eval "$run_cmd" 2>/dev/null
+      else
+        eval "$run_cmd"
+      fi
+      rc=$?
+      if [ "$rc" -eq 0 ]; then
+        if [ "$reverse_connection" = "yes" ]; then echo " Connected!" | tee --append ${OCS_LOGFILE}; fi
+        break
+      fi
+      if [ "$reverse_connection" = "yes" ]; then
+        echo -n "." | tee --append ${OCS_LOGFILE}
+        sleep "$reverse_connection_retry_interval"
+        retry_cnt=$((retry_cnt + reverse_connection_retry_interval))
+      else
+        break
+      fi
+    done
+    if [ "$rc" -ne 0 ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "Failed to run command: $run_cmd"
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      echo "$msg_program_stop!" | tee --append ${OCS_LOGFILE}
+      exit 1
+    fi
+    NC_PORT=$((NC_PORT + 6))
+    if [ "$source_type" = "disk" -a -z "$source_hd" ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "Source type is disk, but source disk name (Ex. hda) can NOT be found!" | tee --append ${OCS_LOGFILE}
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      echo "$msg_program_stop!" | tee --append ${OCS_LOGFILE}
+      echo -n "$msg_press_enter_to_continue"
+      read
+      clean_tmp_dirs
+      exit 1
+    fi
+    # wait for client to download it
+    if [ "$reverse_connection" = "yes" ]; then
+      case "$ONTHEFLY_NET_PIPE" in
+        netcat) run_cmd="cat $hd_src_tmp/${d2d_psuedo_img}.tgz | $NC_CMD $NC_QUIT_OPT $NC_CLIENT_EXTRA_OPT $SOURCE_IP $NC_PORT" ;;
+        nuttcp) run_cmd="cat $hd_src_tmp/${d2d_psuedo_img}.tgz | $NC_CMD -r -s $NUTTCP_CLI_EXTRA_OPT -P $NC_PORT -p $((NC_PORT + 1)) $SOURCE_IP 2>>$ocs_nuttcp_log" ;;
+      esac
+    else
+      case "$ONTHEFLY_NET_PIPE" in
+        netcat) run_cmd="cat $hd_src_tmp/${d2d_psuedo_img}.tgz | $NC_CMD -l $NC_LOCAL_PORT_OPT $NC_PORT &" ;;
+        nuttcp) run_cmd="cat $hd_src_tmp/${d2d_psuedo_img}.tgz | $NC_CMD -1 -s --nofork $NUTTCP_SRV_EXTRA_OPT -P $NC_PORT -p $((NC_PORT + 1)) &" ;;
+      esac
+    fi
+    local retry_cnt=0
+    local max_retries="$reverse_connection_timeout"
+    if [ "$reverse_connection" = "yes" ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+      echo -n "$msg_waiting_for_dest_to_listen $NC_PORT." | tee --append ${OCS_LOGFILE}
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    else
+      echo "Running: $run_cmd" | tee --append ${OCS_LOGFILE}
+    fi
+    while [ "$max_retries" -eq 0 ] || [ "$retry_cnt" -lt "$max_retries" ]; do
+      if [ "$reverse_connection" = "yes" ]; then
+        eval "$run_cmd" 2>/dev/null
+      else
+        eval "$run_cmd"
+      fi
+      rc=$?
+      if [ "$rc" -eq 0 ]; then
+        if [ "$reverse_connection" = "yes" ]; then echo " Connected!" | tee --append ${OCS_LOGFILE}; fi
+        break
+      fi
+      if [ "$reverse_connection" = "yes" ]; then
+        echo -n "." | tee --append ${OCS_LOGFILE}
+        sleep "$reverse_connection_retry_interval"
+        retry_cnt=$((retry_cnt + reverse_connection_retry_interval))
+      else
+        break
+      fi
+    done
+    if [ "$rc" -ne 0 ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "Failed to run command: $run_cmd"
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      echo "$msg_program_stop!" | tee --append ${OCS_LOGFILE}
+      exit 1
+    fi
+    NC_PORT=$((NC_PORT + 6))
+  elif [ "$STATUS" = "clone_client" ]; then
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+    echo "$msg_this_is_for_target_machine" | tee --append ${OCS_LOGFILE}
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    if [ "$reverse_connection" = "yes" ]; then
+      local local_port_opt_clean="$(echo $NC_LOCAL_PORT_OPT | sed -r -e 's/-q\s*[0-9]+//g')"
+      case $ONTHEFLY_NET_PIPE in
+        netcat) run_cmd="$NC_CMD -l $local_port_opt_clean $NC_PORT > $hd_tgt_tmp/target_type.ocs_onthefly" ;;
+        nuttcp) run_cmd="$NC_CMD -1 -s --nofork $NUTTCP_SRV_EXTRA_OPT -P $NC_PORT -p $((NC_PORT + 1)) 2>>$ocs_nuttcp_log > $hd_tgt_tmp/target_type.ocs_onthefly" ;;
+      esac
+    else
+      case $ONTHEFLY_NET_PIPE in
+        netcat) run_cmd="$NC_CMD $NC_CLIENT_EXTRA_OPT $SOURCE_IP $NC_PORT > $hd_tgt_tmp/target_type.ocs_onthefly" ;;
+        nuttcp) run_cmd="$NC_CMD -r -s $NUTTCP_CLI_EXTRA_OPT -P $NC_PORT -p $((NC_PORT + 1)) $SOURCE_IP 2>>$ocs_nuttcp_log > $hd_tgt_tmp/target_type.ocs_onthefly" ;;
+      esac
+    fi
+    echo "Running: $run_cmd"
+    eval $run_cmd
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "Failed to run command: $run_cmd"
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      echo "$msg_program_stop!" | tee --append ${OCS_LOGFILE}
+      exit 1
+    fi
+    NC_PORT=$((NC_PORT + 6))
+    . $hd_tgt_tmp/target_type.ocs_onthefly
+    source_type=$source_type
+    if [ "$source_type" = "partition" ]; then
+      # If neither -k nor partition creation option (-k1/-k2/-k0) was specified, default to -k
+      if ! echo " $opt_for_ocs_sr_restore_this_run " | grep -Eq "[[:space:]]+(-k|-k0|-k1|-k2|--no-sfdisk|--fdisk-proportion|--fdisk-manual)[[:space:]]+"; then
+        create_part="no"
+        create_part_type=""
+        opt_for_ocs_sr_restore_this_run="-k $opt_for_ocs_sr_restore_this_run"
+      fi
+    fi
+    if [ "$target_type" = "disk" -a -z "$target_hd" ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "Target type is disk, but target disk name (Ex. hdb) can NOT be found!" | tee --append ${OCS_LOGFILE}
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      echo "$msg_program_stop!" | tee --append ${OCS_LOGFILE}
+      echo -n "$msg_press_enter_to_continue"
+      read
+      clean_tmp_dirs
+      exit 1
+    fi
+    # Get the pt and mbr... from server
+    if [ "$reverse_connection" = "yes" ]; then
+      local local_port_opt_clean="$(echo $NC_LOCAL_PORT_OPT | sed -r -e 's/-q\s*[0-9]+//g')"
+      case "$ONTHEFLY_NET_PIPE" in
+        netcat) run_cmd="$NC_CMD -l $local_port_opt_clean $NC_PORT > $hd_tgt_tmp/${d2d_psuedo_img}.tgz" ;;
+        nuttcp) run_cmd="$NC_CMD -1 -s --nofork $NUTTCP_SRV_EXTRA_OPT -P $NC_PORT -p $((NC_PORT + 1)) 2>>$ocs_nuttcp_log > $hd_tgt_tmp/${d2d_psuedo_img}.tgz" ;;
+      esac
+    else
+      case "$ONTHEFLY_NET_PIPE" in
+        netcat) run_cmd="$NC_CMD $NC_CLIENT_EXTRA_OPT $SOURCE_IP $NC_PORT > $hd_tgt_tmp/${d2d_psuedo_img}.tgz" ;;
+        nuttcp) run_cmd="$NC_CMD -r -s $NUTTCP_CLI_EXTRA_OPT -P $NC_PORT -p $((NC_PORT + 1)) $SOURCE_IP 2>>$ocs_nuttcp_log > $hd_tgt_tmp/${d2d_psuedo_img}.tgz" ;;
+      esac
+    fi
+    echo "Running: $run_cmd"
+    eval $run_cmd
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "Failed to run command: $run_cmd"
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      echo "$msg_program_stop!" | tee --append ${OCS_LOGFILE}
+      exit 1
+    fi
+    NC_PORT=$((NC_PORT + 6))
+    if [ ! -f "$hd_tgt_tmp/${d2d_psuedo_img}.tgz" ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "The partition table, MBR infomation is not received from another machine (IP address $SOURCE_IP)!" | tee --append ${OCS_LOGFILE}
+      echo "$msg_program_stop" | tee --append ${OCS_LOGFILE}
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      exit 1
+    fi
+    ( 
+      cd $hd_tgt_tmp/
+      tar -xzf ${d2d_psuedo_img}.tgz
+    )
+  fi
+} # end of prepare_network_clone_dev_info
+#
+local_dev_clone() {
+  local restore_psuedo_img_cmd
+  case "$source_type" in
+    partition)
+      restore_psuedo_img_cmd="LC_ALL=C ocs-sr --ocsroot $hd_src_tmp -l en_US.UTF-8 --batch -scr -p true $opt_for_ocs_sr_restore_this_run ld2d_restoreparts $d2d_psuedo_img $tgt_dev"
+      echo "Cloning the source device to /dev/$tgt_dev. Running:" | tee --append ${OCS_LOGFILE}
+      echo "$restore_psuedo_img_cmd" | tee --append ${OCS_LOGFILE}
+      eval $restore_psuedo_img_cmd
+      ;;
+    disk)
+      echo $msg_delimiter_star_line
+      restore_psuedo_img_cmd="LC_ALL=C ocs-sr --ocsroot $hd_src_tmp -l en_US.UTF-8 --batch -scr -p true $opt_for_ocs_sr_restore_this_run ld2d_restoredisk $d2d_psuedo_img $target_hd"
+      echo "Cloning the source device to /dev/$tgt_dev. Running:" | tee --append ${OCS_LOGFILE}
+      echo "$restore_psuedo_img_cmd" | tee --append ${OCS_LOGFILE}
+      eval $restore_psuedo_img_cmd
+      ;;
+   esac
+   # To read do_ntfs_512to4k_fix_flag and do_ntfs_4kto512_fix_flag after ocs-sr restoring job.
+   if [ -e /var/lib/clonezilla/ocs-vars ]; then
+     local backup_postaction="$postaction"
+     local backup_source_type="$source_type"
+     local backup_mode="$mode"
+     local backup_ocs_onthefly_mode="$ocs_onthefly_mode"
+     local backup_src_dev="$src_dev"
+     local backup_tgt_dev="$tgt_dev"
+     local backup_ocs_user_mode="$ocs_user_mode"
+     . /var/lib/clonezilla/ocs-vars
+     postaction="$backup_postaction"
+     source_type="$backup_source_type"
+     mode="$backup_mode"
+     ocs_onthefly_mode="$backup_ocs_onthefly_mode"
+     src_dev="$backup_src_dev"
+     tgt_dev="$backup_tgt_dev"
+     ocs_user_mode="$backup_ocs_user_mode"
+   fi
+} # end of local_dev_clone
+#
+show_target_machine_prompt() {
+  local my_ip_one example_target net_filter_opt use_netcat_nuttcp_opt
+  if [ "$STATUS" = "clone_server" ]; then
+    case "$source_type" in
+      partition) example_target="sda1, sda2 or..." ;;
+      disk)      example_target="sda, sdb or..." ;;
+    esac
+
+    echo "$msg_delimiter_star_line" | tee --append $OCS_LOGFILE
+    [ -n "$net_filter" ] && net_filter_opt="--net-filter $net_filter"
+    if [ "$ONTHEFLY_NET_PIPE" != "$ONTHEFLY_NET_PIPE_DEFAULT" ]; then
+      use_netcat_nuttcp_opt="-np $ONTHEFLY_NET_PIPE"
+    fi
+
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+    if [ "$reverse_connection" = "yes" ]; then
+      echo "You can now boot the destination machine with Clonezilla live and enter command line prompt." | tee --append ${OCS_LOGFILE}
+      echo "Then you can run the following command(s) on the destination machine to start remote cloning:" | tee --append ${OCS_LOGFILE}
+      echo "sudo su -" | tee --append ${OCS_LOGFILE}
+      echo "ocs-live-netcfg ($msg_setup_network_first)" | tee --append ${OCS_LOGFILE}
+      echo "$ocs -rv $net_filter_opt $use_netcat_nuttcp_opt -d [TARGET_DEV]" | tee --append ${OCS_LOGFILE}
+      echo "TARGET_DEV example: $example_target" | tee --append ${OCS_LOGFILE}
+      case "$source_type" in
+      partition)
+        echo "$msg_if_clone_the_partition_to_hda1_in_target_machine:" | tee --append $OCS_LOGFILE
+        echo "$ocs -rv $net_filter_opt $use_netcat_nuttcp_opt -d sdc1" | tee --append $OCS_LOGFILE
+        ;;
+      disk)
+        echo "$msg_if_clone_the_disk_to_hda_in_target_machine:" | tee --append $OCS_LOGFILE
+        echo "$ocs -rv $net_filter_opt $use_netcat_nuttcp_opt -d sdc" | tee --append $OCS_LOGFILE
+        ;;
+      esac
+    else
+      if [ "$(echo $my_ip | wc -w)" -gt 1 ]; then
+        my_ip_one="$(echo $my_ip | awk -F" " '{print $1}')"
+        echo "Multiple IP addresses exist ($my_ip). Show only one as an example in the following: $my_ip_one." | tee --append ${OCS_LOGFILE}
+      else
+        my_ip_one="$my_ip"
+      fi
+      echo "$msg_now_run_this_cmd_in_target_machine:" | tee --append ${OCS_LOGFILE}
+      echo "sudo su -" | tee --append ${OCS_LOGFILE}
+      echo "ocs-live-netcfg ($msg_setup_network_first)" | tee --append ${OCS_LOGFILE}
+      echo "$ocs $net_filter_opt $use_netcat_nuttcp_opt -s $my_ip_one -d [TARGET_DEV]" | tee --append ${OCS_LOGFILE}
+      echo "TARGET_DEV example: $example_target" | tee --append ${OCS_LOGFILE}
+      case "$source_type" in
+      partition)
+        echo "$msg_if_clone_the_partition_to_hda1_in_target_machine:" | tee --append $OCS_LOGFILE
+        echo "$ocs $net_filter_opt $use_netcat_nuttcp_opt -s $my_ip_one -d sdc1" | tee --append $OCS_LOGFILE
+        ;;
+      disk)
+        echo "$msg_if_clone_the_disk_to_hda_in_target_machine:" | tee --append $OCS_LOGFILE
+        echo "$ocs $net_filter_opt $use_netcat_nuttcp_opt -s $my_ip_one -d sdc" | tee --append $OCS_LOGFILE
+        ;;
+      esac
+    fi
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    echo "$msg_delimiter_star_line" | tee --append $OCS_LOGFILE
+  fi
+}
+#
+clone_over_net() {
+  local fn example_target ipart part_fs size my_ip_one use_netcat_nuttcp_opt
+  local restore_psuedo_img_cmd
+  if [ "$STATUS" = "clone_server" ]; then
+    case "$source_type" in
+      partition)
+        for i in $src_dev; do
+          echo "Running the clone server for $i in port $NC_PORT..." | tee --append $OCS_LOGFILE
+          part_fs="$(grep -Ew "/dev/$i" $src_pt_info | awk -F" " '{print $2}')"
+          if [ -z "$part_fs" ]; then
+             [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+             echo "No file system was found in /dev/$i!" | tee --append $OCS_LOGFILE
+             echo "Skip feeding $i..." | tee --append $OCS_LOGFILE
+             [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+          else
+             check_if_dev_busy $i
+             local bitlocker_partition_unlocked="${bitlocker_decr_part_dir}/${i}/dislocker-file"
+             if [[ -f "$bitlocker_partition_unlocked" ]]
+             then
+                onthefly_feed_partition_or_lv_in_server $part_fs ..${bitlocker_partition_unlocked}
+             else
+                onthefly_feed_partition_or_lv_in_server $part_fs $i
+             fi
+          fi
+        done
+        example_target="sda1, sda2 or..."
+        ;;
+      disk)
+        # $src_pt_info:
+        # "/dev/$part $filesystem $pt_size" 
+        exec 5< $src_pt_info
+        while read -u 5 ipart part_fs size; do
+          if [ -n "$(echo $ipart | grep -E "^[[:space:]]*#")" ]; then
+             # Skip the comment line
+             continue
+	  fi
+          spart="${ipart#/dev/*}"
+          if [ -z "$part_fs" ]; then
+             [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+             echo "No file system was found in /dev/$spart!" | tee --append $OCS_LOGFILE
+             echo "Skip feeding partition /dev/$spart" | tee --append $OCS_LOGFILE
+             [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+          elif [ -n "$(echo $part_fs | grep -Ei "(swap|extended)")" ]; then
+             echo "Skip feeding partition $spart since it is $part_fs..." | tee --append $OCS_LOGFILE
+          else
+             check_if_dev_busy $spart
+             local bitlocker_partition_unlocked="${bitlocker_decr_part_dir}/${spart}/dislocker-file"
+             if [[ -f "$bitlocker_partition_unlocked" ]]
+             then
+                onthefly_feed_partition_or_lv_in_server $part_fs ..${bitlocker_partition_unlocked}
+             else
+                onthefly_feed_partition_or_lv_in_server $part_fs $spart
+             fi
+          fi
+        done
+        exec 5<&-
+        example_target="sda, sdb or..."
+        ;;
+    esac
+  elif [ "$STATUS" = "clone_client" ]; then
+    # To obtain opt_for_ocs_sr_restore_assigned_from_src provided by server
+    if [ -f "$hd_tgt_tmp/${d2d_psuedo_img}/ocs-onthefly-param.info" ] && is_safe_info_file "$hd_tgt_tmp/${d2d_psuedo_img}/ocs-onthefly-param.info" "opt_for_ocs_sr_restore_assigned_from_src"; then
+      . $hd_tgt_tmp/${d2d_psuedo_img}/ocs-onthefly-param.info
+    fi
+    case "$source_type" in
+      partition)
+         echo $msg_delimiter_star_line
+         restore_psuedo_img_cmd="LC_ALL=C ocs-sr --ocsroot $hd_tgt_tmp -l en_US.UTF-8 --batch -j2 -scr -p true --data-port $NC_PORT $opt_for_ocs_sr_restore_assigned_from_src $opt_for_ocs_sr_restore_this_run nd2d_restoreparts $d2d_psuedo_img $tgt_dev"
+         echo "Cloning the source device to /dev/$tgt_dev. Running:" | tee --append ${OCS_LOGFILE}
+         echo "$restore_psuedo_img_cmd" | tee --append ${OCS_LOGFILE}
+         eval $restore_psuedo_img_cmd
+         ;;
+      disk)
+         echo $msg_delimiter_star_line
+	 restore_psuedo_img_cmd="LC_ALL=C ocs-sr --ocsroot $hd_tgt_tmp -l en_US.UTF-8 --batch -j2 -scr -p true --data-port $NC_PORT $opt_for_ocs_sr_restore_assigned_from_src $opt_for_ocs_sr_restore_this_run nd2d_restoredisk $d2d_psuedo_img $target_hd"
+         echo "Cloning the source device to /dev/$tgt_dev. Running:" | tee --append ${OCS_LOGFILE}
+         echo "$restore_psuedo_img_cmd" | tee --append ${OCS_LOGFILE}
+         eval $restore_psuedo_img_cmd
+         ;;
+    esac
+    # To read do_ntfs_512to4k_fix_flag and do_ntfs_4kto512_fix_flag after ocs-sr restoring job.
+    if [ -e /var/lib/clonezilla/ocs-vars ]; then
+      local backup_postaction="$postaction"
+      local backup_source_type="$source_type"
+      local backup_mode="$mode"
+      local backup_ocs_onthefly_mode="$ocs_onthefly_mode"
+      local backup_src_dev="$src_dev"
+      local backup_tgt_dev="$tgt_dev"
+      local backup_ocs_user_mode="$ocs_user_mode"
+      . /var/lib/clonezilla/ocs-vars
+      postaction="$backup_postaction"
+      source_type="$backup_source_type"
+      mode="$backup_mode"
+      ocs_onthefly_mode="$backup_ocs_onthefly_mode"
+      src_dev="$backup_src_dev"
+      tgt_dev="$backup_tgt_dev"
+      ocs_user_mode="$backup_ocs_user_mode"
+    fi
+  fi
+} # end of clone_over_net
+#
+pre_checking() {
+# Check if it runs in DRBL server and it's not DRBL/Clonezilla live. If true, warn user!
+# Get the live media mount point.
+get_live_media_mnt_point
+
+if [ -d "$pxecfg_pd" -a ! -d "/$LIVE_MEDIA" ]; then
+  [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+  echo "$msg_Warning!!! $msg_should_not_run_ocs_onthefly_in_server"
+  echo "$msg_are_u_sure_u_want_to_continue ?"
+  [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+  echo "[y/N]"
+  disable_stdin_non_blocking_mode
+  read clone_ans
+  case "$clone_ans" in
+	  [y|Y][eE][sS])
+          [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+	  echo "$msg_really_dangerous_then_continue"
+          [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+	  echo -n "$msg_press_enter_to_continue"
+	  disable_stdin_non_blocking_mode
+	  read
+	  ;;
+	  *)
+	  exit 0
+	  ;;
+  esac
+fi
+
+# check grub_partition if we want to install grub
+if [ "$install_grub" = "on" ]; then
+  if [ -z "`echo $grub_partition | grep "/dev/[sh]d[a-z][1-9]*"`" -a "$grub_partition" != "auto" ]; then
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+    echo "\"$grub_partition\" $msg_is_not_valid_grub_root." | tee --append $OCS_LOGFILE
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    echo "$msg_program_stop" | tee --append ${OCS_LOGFILE}
+    exit 1
+  fi
+fi
+
+#
+if [ "$mode" = "local" ]; then
+  # check if source and target are the same one if it's local clone!!!
+  # we do not accept hda -> hda or hda2 -> hda2, however, hda2 -> hda3 is ok.
+  for itgt in $tgt_dev; do
+    for isrc in $src_dev; do
+      if [ "$itgt" = "$isrc" ]; then
+        [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+        echo "$msg_src_target_r_same_dev ($isrc -> $itgt)" | tee --append $OCS_LOGFILE
+        [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+        echo "$msg_program_stop" | tee --append ${OCS_LOGFILE}
+        exit 1
+      fi
+    done
+  done
+fi
+} # end of pre_checking
+
+#
+USAGE() {
+    echo "Usage:"
+    echo "To run clonezilla on-the-fly:"
+    echo "$ocs [OPTION]"
+    echo "Option"
+    echo "-b, -batch, --batch, --batch-mode   (DANGEROUS!) Run program in batch mode, i.e. without any prompt or wait for pressing enter key. //NOTE// You have to use '-batch' instead of '-b' when you want to use it in the boot parameters. Otherwise the program init on system will honor '-b', too."
+    echo "-cmf, --chk-chksum-for-files-in-dev    Do the files checksum inspection for cloned files in destination devices."
+    echo "-d, --destination, --target DEV        Specify the target device as DEV (can be with or without /dev/, e.g., /dev/sda or sda, /dev/sda1 or sda1...)"
+    echo "-e1, --change-geometry NTFS-BOOT-PARTITION  Force to change the CHS (cylinders, heads, sectors) value of NTFS boot partitoin after image is restored. NTFS-BOOT-PARTITION can be one of \"/dev/sda1\", \"/dev/sda2\"... or \"auto\" (\"auto\" will let clonezilla detect the NTFS boot partition automatically)"
+    echo "-e2, --load-geometry-from-edd  Force to use the CHS (cylinders, heads, sectors) from EDD (Enhanced Disk Device) when creating partition table by sfdisk"
+    echo "-r, --resize-partition   Resize the file system size to fit the partition size in the destination disk. It is normally used when when a small partition image is restored to a larger partition."
+    echo "-f, --source DEV         Specify the source device as DEV (can be with or without /dev/, e.g., /dev/sda or sda, /dev/sda1 or sda1...)"
+    echo "-g, --grub-install GRUB_PARTITION     Install grub in the MBR of the disk containing partition GRUB_PARTITION with root grub directory in the same GRUB_PARTITION when restoration finishes, GRUB_PARTITION can be one of \"/dev/sda1\", \"/dev/sda2\"... or \"auto\" (\"auto\" will let clonezilla detect the grub root partition automatically). If \"auto\" is assigned, it will work if grub partition and root partition are not in the same partition."
+    echo "--net-filter PROGRAM     Use the PROGRAM (gzip/lzop/bzip2/xz/lz4/zstd/zxc/kanzi/cat) before sending partition data to netcat/nuttcp (only in network clone mode). The default action is zstd. Use \"cat\" if you do not want to compress (Good for fast internode network)."
+    echo "-nogui, --nogui          Do not show GUI (TUI) of Partclone or Partimage, use text only"
+    echo "-rescue, --rescue        Turn on rescue mode, i.e. try to skip bad sectors."
+    echo "-rvds, --rvds, -rvd, --rvd  Remove the NTFS volume dirty flag in source NTFS file system before cloning it."
+    echo "-rvdd, --rvdd            Remove the NTFS volume dirty flag in destination NTFS file system after cloning it (default)."
+    echo "-irvdd, --irvdd, -irvd, --irvd  Skip removing the NTFS volume dirty flag in destination NTFS file system after cloning it."
+    echo "-irhr, --irhr            Skip removing the Linux udev hardware records on the restored GNU/Linux."
+    echo "-ius, --ius              Skip updating syslinux-related files on the restored GNU/Linux."
+    echo "-iui, --iui              Skip updating initramfs file(s) on the restored GNU/Linux."
+    echo "-icds, --ignore-chk-dsk-size-pt  Skip checking destination disk size before creating the partition table on it. By default it will be checked and if the size is smaller than the source disk, quit."
+    echo "-iefi, --ignore-update-efi-nvram  Skip updating boot entries in EFI NVRAm after cloning."
+    echo "-k, --no-sfdisk          Do NOT create partition table in boot sector in target machine"
+    echo "-k0,                     Create partition table based on the partition table from the source disk. Just an option to let us explain the action easier."
+    echo "-k1,                     Create partition table in the target disk proportionally."
+    echo "-k2,                     Enter command line prompt to create partition table manually before restoring image."
+    echo "-j2, --clone-hidden-data  Use dd to clone the image of the data between MBR (1st sector, i.e. 512 bytes) and 1st partition, which might be useful for some recovery tool."
+    echo "-m, --no-boot-loader-clone  Do NOT clone boot loader"
+    echo "-o, --load-geometry      Force to use the saved CHS (cylinders, heads, sectors) when using sfdisk in restoring."
+    echo "-q1, --force-to-use-dd   Force to use sector-by-sector copy (supports all filesystem, but inefficient). By default we will use partclone to clone a partition."
+    echo "-po, --port PORT          Specify the netcat port (Only in network clone mode)"
+    echo "-p, -pa, --postaction [choose|poweroff|reboot|true|CMD]  When cloning job finishes, the action to be run, e.g. poweroff, reboot, enter command line prompt or run CMD you assign"
+    echo "-a, --server             Specify the running machine is in network clone server."
+    echo "-s, --source-IP IP       Specify the source IP address (used in target client machine, for the standard connection mode), or the destination IP address (used in the source machine, for the reverse-connection mode, i.e., NAT bypass)."
+    echo "-t, --no-restore-mbr     Do NOT restore the MBR (Mater Boot Record) when cloning. If this option is set, you must make sure there is an existing MBR in the current restored harddisk. Default is to restore."
+    echo "-t1, --restore-raw-mbr   Restores the prebuilt bootloader from syslinux (For Windows only)"
+    echo "-t2, --no-restore-ebr    Do NOT restore the EBR (Extended Boot Record) when restoring image. Default is to restore"
+    echo "-v, --verbose            Prints verbose information"
+    echo "-uoab, --use-ocs-alias-blkdev  Use Clonezilla alias block device name (i.e., ocs-*d*)"
+    echo "-ruoab, --reset-use-ocs-alias-blkdev Reset the 'use_ocs_alias_blkdev' prompt status so it will ask again."
+    echo "-np --net-pipe  PROGRAM  Use PROGRAM as network pipe program. Available: netcat, nuttcp. Default is $netpipe_default"
+    echo "-rv, --reverse-connection  Reverse the connection initiation in network clone (Destination machine listens, Source machine connects)."
+    echo "-x, --interactive        Interactive mode."
+    echo "-bm, --beginner-mode     Run in beginner mode. This is a short way for \"-um beginner\"."
+    echo "-em, --expert-mode       Run in expert mode. This is a short way for \"-um expert\"."
+    echo "-um, --user-mode [beginner|expert]      Specify the mode to use."
+    echo "-edio, --enable-direct-io   Enable the direct IO mode of Partclone when reading from or writing to NVMe SSD."
+    echo "-sro, --source-read-only, --source-dev-armour   Enable hybrid read-only write-blocking armour for source block device(s), MDRAID arrays, and LVM volumes when cloning."
+    echo "-nsro, --no-source-read-only, --skip-source-read-only, --disable-source-dev-armour  Disable write-blocking armour for source device(s)."
+    echo "Ex:"
+    echo "1. To clone local sda to local sdb, run"
+    echo "   $ocs -f sda -d sdb"
+    echo "2. To clone sda (in machine A with IP 192.168.100.1) to sda (in machine B) via network,"
+    echo "   In machine A, boot it into DRBL client mode or boot on Clonezilla live, then run"
+    echo "   $ocs -a -f sda"
+    echo "   Then in machine B, boot it into DRBL client mode or boot on Clonezilla live, too. Then run"
+    echo "   $ocs -s 192.168.100.1 -d sda"
+    echo "3. To clone sda (in machine A) to sda (in machine B with IP 192.168.100.2) via network"
+    echo "   using Reverse Connection (when machine A is behind a strict NAT/CGNAT),"
+    echo "   First, in machine A (the source machine), run:"
+    echo "   $ocs -a -rv -s 192.168.100.2 -f sda"
+    echo "   Then, in machine B (the target/destination machine), run:"
+    echo "   $ocs -rv -d sda"
+    echo
+}
+#
+ask_disk_to_local_disk() {
+   local available_harddisk_no ANS_TMP
+   # src_dev, tgt_dev is like hda, sda...
+   available_harddisk_no="$(LC_ALL=C get_harddisk_list | wc -w)"
+   if [ "$available_harddisk_no" -lt 2 ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "To do local disk to disk clone, there must be at least 2 harddisks in the machine! Only $available_harddisk_no disk is found!" | tee --append $OCS_LOGFILE
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      echo "$msg_program_stop" | tee --append ${OCS_LOGFILE}
+      echo -n "$msg_press_enter_to_continue"
+      read
+      exit 1
+   fi
+   ANS_TMP=`mktemp /tmp/ocs_ans.XXXXXX`
+   trap "[ -f "$ANS_TMP" ] && rm -f $ANS_TMP" HUP INT QUIT TERM EXIT
+   get_input_dev_name $ANS_TMP harddisk checklist yes "$msg_local_source_disk \n$msg_linux_disk_naming"
+   # we have to remove " (comes with checklist in dialog) so that for loop
+   # will work (Specially for FC3/4...)
+   src_dev="$(cat $ANS_TMP | tr -d \")"
+   [ -z "$src_dev" ] && exit 1
+   check_input_hd $src_dev
+
+   get_input_dev_name $ANS_TMP harddisk checklist yes "$msg_local_target_disk \n$msg_linux_disk_naming" "$src_dev"
+   # we have to remove " (comes with checklist in dialog) so that for loop
+   # will work (Specially for FC3/4...)
+   tgt_dev="$(cat $ANS_TMP | tr -d \")"
+   [ -f "$ANS_TMP" ] && rm -f $ANS_TMP
+   [ -z "$tgt_dev" ] && exit 1
+   check_input_hd $tgt_dev
+} # end of ask_disk_to_local_disk
+#
+ask_disk_to_remote_disk() {
+   local ANS_TMP
+   # tgt_dev is like hda, sda...
+   ANS_TMP=`mktemp /tmp/ocs_ans.XXXXXX`
+   trap "[ -f "$ANS_TMP" ] && rm -f $ANS_TMP" HUP INT QUIT TERM EXIT
+   get_input_dev_name $ANS_TMP harddisk checklist yes "$msg_local_source_disk \n$msg_linux_disk_naming"
+   # we have to remove " (comes with checklist in dialog) so that for loop
+   # will work (Specially for FC3/4...)
+   src_dev="$(cat $ANS_TMP | tr -d \")"
+   [ -f "$ANS_TMP" ] && rm -f $ANS_TMP
+   [ -z "$src_dev" ] && exit 1
+   check_input_hd $src_dev
+}
+ask_part_to_local_part() {
+   local available_partition_no ANS_TMP
+   # src_dev, tgt_dev is like hda1, sda1...
+   get_partition_list
+   # The partition_list is got from get_partition_list.
+   available_partition_no="$(echo $partition_list | wc -w)"
+   if [ "$available_partition_no" -lt 2 ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "To do local disk to disk clone, there must be at least 2 partitions in the machine! Only $available_partition_no disk is found!" | tee --append $OCS_LOGFILE
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      echo "$msg_program_stop" | tee --append ${OCS_LOGFILE}
+      echo -n "$msg_press_enter_to_continue"
+      read
+      exit 1
+   fi
+   ANS_TMP=`mktemp /tmp/ocs_ans.XXXXXX`
+   trap "[ -f "$ANS_TMP" ] && rm -f $ANS_TMP" HUP INT QUIT TERM EXIT
+
+   get_input_dev_name $ANS_TMP partition checklist yes "$msg_local_source_part \n$msg_linux_parts_MS_mapping"
+   # we have to remove " (comes with checklist in dialog) so that for loop
+   # will work (Specially for FC3/4...)
+   src_dev="$(cat $ANS_TMP | tr -d \")"
+   [ -z "$src_dev" ] && exit 1
+   check_input_partition $src_dev
+
+   get_input_dev_name $ANS_TMP partition checklist yes "$msg_local_target_part \n$msg_linux_parts_MS_mapping" "$src_dev"
+   # we have to remove " (comes with checklist in dialog) so that for loop
+   # will work (Specially for FC3/4...)
+   tgt_dev="$(cat $ANS_TMP | tr -d \")"
+   [ -f "$ANS_TMP" ] && rm -f $ANS_TMP
+   [ -z "$tgt_dev" ] && exit 1
+   check_input_partition $tgt_dev
+} # end of ask_part_to_local_part
+#
+ask_part_to_remote_part() {
+   local ANS_TMP
+   # src_dev is like hda1, sda1...
+   ANS_TMP=`mktemp /tmp/ocs_ans.XXXXXX`
+   trap "[ -f "$ANS_TMP" ] && rm -f $ANS_TMP" HUP INT QUIT TERM EXIT
+   get_input_dev_name $ANS_TMP partition checklist yes "$msg_local_source_part \n$msg_linux_parts_MS_mapping"
+   # we have to remove " (comes with checklist in dialog) so that for loop
+   # will work (Specially for FC3/4...)
+   src_dev="$(cat $ANS_TMP | tr -d \")"
+   [ -f "$ANS_TMP" ] && rm -f $ANS_TMP
+   [ -z "$src_dev" ] && exit 1
+   check_input_partition $src_dev
+} # end of ask_part_to_remote_part
+
+#
+get_onthefly_input_param() {
+  local TMP ASK_OCS_ONTHEFLY_TYPE ocs_otf_type
+  # (1) disk to local disk
+  # (2) disk to remote disk
+  # (3) partiiton to local partition
+  # (4) partiiton to remote partition
+
+  if  [ "$show_local_menu_in_ocs_onthefly" = "yes" ]; then
+    # Only menus for local cloning
+    disk_to_local_disk_dia_des
+    part_to_local_part_dia_des
+  elif  [ "$show_remote_menu_in_ocs_onthefly" = "yes" ]; then
+    # Only menus for remote cloning
+    disk_to_remote_disk_dia_des
+    part_to_remote_part_dia_des
+  else
+    # Show all menus
+    disk_to_local_disk_dia_des
+    part_to_local_part_dia_des
+    disk_to_remote_disk_dia_des
+    part_to_remote_part_dia_des
+  fi
+  TMP="$(mktemp /tmp/ontheflymenu.XXXXXX)"
+  ASK_OCS_ONTHEFLY_TYPE=1
+  while [ "$ASK_OCS_ONTHEFLY_TYPE" -ne 0 ]; do
+    $DIA --backtitle "$msg_nchc_free_software_labs" --title  \
+    "$msg_nchc_clonezilla" --menu "$msg_clonezilla_is_free_and_no_warranty\n$msg_overwrite_data_on_disk_when_cloning\n$msg_choose_mode_ocs_onthefly" \
+    0 0 0 \
+    $disk_to_local_disk_msg_1 $disk_to_local_disk_msg_2 \
+    $disk_to_remote_disk_msg_1 $disk_to_remote_disk_msg_2 \
+    $part_to_local_part_msg_1 $part_to_local_part_msg_2 \
+    $part_to_remote_part_msg_1 $part_to_remote_part_msg_2 \
+    "exit"           "$msg_exit. $msg_enter_cml" \
+    2> $TMP
+    ocs_otf_type="$(cat $TMP)"
+    if [ -z "$ocs_otf_type" ]; then
+      ASK_OCS_ONTHEFLY_TYPE=1
+    else
+      ASK_OCS_ONTHEFLY_TYPE=0
+    fi
+  done
+  [ -f "$TMP" ] && rm -f $TMP
+  [ -z "$ocs_otf_type" ] && echo "You must specify the action! Program terminated!!!" && exit 1
+  # ocs_mode_prompt is to be shown in the title of dialog menu later
+  ocs_mode_prompt="$ocs_otf_type"
+  case "$ocs_otf_type" in
+    disk_to_local_disk)	ask_disk_to_local_disk;;
+    disk_to_remote_disk) 
+                        STATUS="clone_server"
+                        network_config_if_necessary
+                        ask_ocs_onthefly_conn_mode_for_source
+                        ask_disk_to_remote_disk;;
+    part_to_local_part) ask_part_to_local_part;;
+    part_to_remote_part) 
+                        STATUS="clone_server"
+                        network_config_if_necessary
+                        ask_ocs_onthefly_conn_mode_for_source
+                        ask_part_to_remote_part;;
+    exit) exit 0;;
+  esac
+} # end of get_onthefly_input_param
+#
+set_ocs_onthefly_extra_param() {
+  local mode_="$1"  # mode_ is one of: disk_to_local_disk, disk_to_remote_disk, part_to_local_part, part_to_remote_part
+  local fdisk_opt
+  local inst_grub_opt
+  # This function is used to be called inside ocs-onthefly, not from other program.
+  local OCS_PARAM_TMP="$(mktemp /tmp/onthefly-extramenu.XXXXXX)"
+
+  # If the mode is only for parts, we won't turn on "-g auto" option by default
+  case "$mode_" in
+    *part) inst_grub_opt="off";;
+        *) inst_grub_opt="on";;
+  esac
+
+  if [ "$ocs_user_mode" = "expert" ]; then
+    $DIA --separate-output --backtitle "$msg_nchc_free_software_labs" --title  \
+    "$msg_ocs_onthefly_advanced_extra_param | $msg_mode: $ocs_mode_prompt" --checklist "$msg_choose_param_to_set_multiple_choices:" \
+    0 0 0 $DIA_ESC \
+    "-g auto "     "$msg_ocs_onthefly_param_g" $inst_grub_opt \
+    "-e1 auto "    "$msg_ocs_onthefly_param_e1" on \
+    "-e2 "         "$msg_ocs_onthefly_param_e2" on \
+    "-j2 "         "$msg_ocs_onthefly_param_j2" on \
+    "-r "          "$msg_ocs_onthefly_param_e" on \
+    "-nogui "      "$msg_ocs_onthefly_param_nogui" off \
+    "-t "          "$msg_ocs_onthefly_param_t" off \
+    "-t1 "         "$msg_ocs_onthefly_param_t1" off \
+    "-t2 "         "$msg_ocs_onthefly_param_t2" off \
+    "-q1 "         "$msg_ocs_onthefly_param_q1" off \
+    "-m "          "$msg_ocs_onthefly_param_m" off \
+    "-rescue "     "$msg_ocs_onthefly_param_rescue" off \
+    "-irhr "       "$msg_ocs_onthefly_param_irhr" off \
+    "-ius "        "$msg_ocs_onthefly_param_ius" off \
+    "-iui "        "$msg_ocs_onthefly_param_iui" off \
+    "-icds "       "$msg_ocs_onthefly_param_icds" off \
+    "-rvds "       "$msg_ocs_onthefly_param_rvd" off \
+    "-irvdd "      "$msg_ocs_onthefly_param_irvd" off \
+    "-iefi "       "$msg_ocs_onthefly_param_iefi" off \
+    "-o "          "$msg_ocs_onthefly_param_o" off \
+    "-batch "      "$msg_ocs_onthefly_param_b" off \
+    "-cmf "        "$msg_ocs_onthefly_param_cmf" off \
+    "-v "          "$msg_ocs_onthefly_param_v" off \
+    "-ps "         "$msg_ocs_onthefly_param_ps" off \
+    "-edio "       "$msg_ocs_onthefly_param_edio" on \
+    2> $OCS_PARAM_TMP
+    # Ask about compression program for clone server
+    if [ "$STATUS" = "clone_server" ]; then
+      $DIA --separate-output --backtitle "$msg_nchc_free_software_labs" --title  \
+      "$msg_ocs_onthefly_advanced_extra_param | $msg_mode: $ocs_mode_prompt" --menu "$msg_choose_net_pipe_program:" \
+      0 0 0 $DIA_ESC \
+      "netcat"   "$msg_ocs_onthefly_param_netcat" \
+      "nuttcp"   "$msg_ocs_onthefly_param_nuttcp" \
+      2> ${OCS_PARAM_TMP}.a
+      # We need to append a space after this parameter so it won't be connected to next parameter.
+      echo -n "-np $(cat "${OCS_PARAM_TMP}.a") " >> $OCS_PARAM_TMP
+      rm -f ${OCS_PARAM_TMP}.a
+
+      $DIA --separate-output --backtitle "$msg_nchc_free_software_labs" --title  \
+      "$msg_ocs_onthefly_advanced_extra_param | $msg_mode: $ocs_mode_prompt" --menu "$msg_choose_param_to_set_before_sending_data:" \
+      0 0 0 $DIA_ESC \
+      "zstd"   "$msg_ocs_onthefly_param_zstd" \
+      "gz"     "$msg_ocs_onthefly_param_gz" \
+      "bzip2"  "$msg_ocs_onthefly_param_bzip2" \
+      "xz"     "$msg_ocs_onthefly_param_xz" \
+      "lzop"   "$msg_ocs_onthefly_param_lzop" \
+      "cat"    "$msg_ocs_onthefly_param_cat" \
+      2> ${OCS_PARAM_TMP}.a
+      # We need to append a space after this parameter so it won't be connected to next parameter.
+      echo -n "--net-filter $(cat "${OCS_PARAM_TMP}.a") " >> $OCS_PARAM_TMP
+      rm -f ${OCS_PARAM_TMP}.a
+    fi
+  else
+    # Beginner mode.
+    if [ "$inst_grub_opt" = "on" ]; then
+      echo "-g auto" "-e1 auto" "-e2" "-r" "-j2" > $OCS_PARAM_TMP
+    else
+      echo "-e1 auto" "-e2" "-r" "-j2" > $OCS_PARAM_TMP
+    fi
+  fi
+
+  # Question about fsck the source partition. By default, no matter it's beginner or advanced mode, we will ask.
+  if [ -z "$fsck_src_part_intr" -a -z "$fsck_src_part_auto" ]; then
+    $DIA --separate-output --backtitle "$msg_nchc_free_software_labs" --title  \
+    "$msg_nchc_clonezilla | $msg_mode: $ocs_mode_prompt" --menu "$msg_choose_param_to_set_single_choice:" \
+    0 0 0 $DIA_ESC \
+    "-sfsck "  "$msg_skip_check_source_fs" \
+    "-fsck "   "$msg_ocs_onthefly_param_fsck_src_part" \
+    "-fsck-y " "$msg_ocs_onthefly_param_fsck_src_part_yes" \
+    2>> $OCS_PARAM_TMP
+  else
+    case "$fsck_src_part_intr" in
+      yes) echo "-fsck " >> $OCS_PARAM_TMP;;
+        *) echo " " >> $OCS_PARAM_TMP;;
+    esac
+    case "$fsck_src_part_auto" in
+      yes) echo "-fsck-y " >> $OCS_PARAM_TMP;;
+        *) echo " " >> $OCS_PARAM_TMP;;
+    esac
+  fi
+
+  # force to strip the unnecessary quotation ', this is specially for dialog (from cdialog) in Mandriva. Otherwise it will cause -p reboot become (containing space) '-p reboot', which is wrong option in dcs.
+  LC_ALL=C perl -pi -e "s/\'//g" $OCS_PARAM_TMP
+
+  # About partition table
+  case "$source_type" in
+    partition)
+    # Partition restore only. default NOT to create partition table
+    local shd_tmp="" thd_tmp=""
+    [ -n "$src_dev" -a "$src_dev" != "ask_user" ] && shd_tmp="$(get_diskname $src_dev)"
+    [ -n "$tgt_dev" -a "$tgt_dev" != "ask_user" ] && thd_tmp="$(get_diskname $tgt_dev)"
+    if [ -n "$shd_tmp" -a -n "$thd_tmp" -a "$shd_tmp" = "$thd_tmp" ]; then
+      # Same disk partition clone, force -k
+      echo "-k " >> $OCS_PARAM_TMP
+    elif [ "$ocs_user_mode" = "expert" ]; then
+      $DIA --backtitle "$msg_nchc_free_software_labs" --title  \
+      "$msg_ocs_onthefly_advanced_extra_param | $msg_mode: $ocs_mode_prompt" --menu "$msg_choose_param_to_set_single_choice $msg_hint_for_fdisk:" \
+      0 0 0 $DIA_ESC \
+      "-k "      "$msg_ocs_onthefly_param_n"  \
+      "-k1 "     "$msg_ocs_param_k1"  \
+      "-k2 "     "$msg_ocs_param_k2"  \
+      "-k0 "     "$msg_use_the_part_table_from_sourcedisk"  \
+      "exit "    "$msg_exit" \
+      2>> $OCS_PARAM_TMP
+    else
+      echo "-k " >> $OCS_PARAM_TMP
+    fi
+    ;;
+    *)
+    # Disk restore, default to create partition table
+    if [ "$ocs_user_mode" = "expert" ]; then
+      $DIA --backtitle "$msg_nchc_free_software_labs" --title  \
+      "$msg_clonezilla_advanced_extra_param | $msg_mode: $ocs_mode_prompt" --menu "$msg_choose_param_to_set_single_choice $msg_hint_for_fdisk:" \
+      0 0 0 $DIA_ESC \
+      "-k0 "     "$msg_use_the_part_table_from_sourcedisk"  \
+      "-k "      "$msg_ocs_onthefly_param_n"  \
+      "-k1 "     "$msg_ocs_param_k1"  \
+      "-k2 "     "$msg_ocs_param_k2"  \
+      "exit "    "$msg_exit" \
+      2>> $OCS_PARAM_TMP
+    else
+      # Beginner mode.
+      $DIA --backtitle "$msg_nchc_free_software_labs" --title  \
+      "$msg_nchc_clonezilla | $msg_mode: $ocs_mode_prompt" --menu "$msg_hint_for_onthefly_fdisk_beginner \n$msg_choose_default_param_if_no_idea" \
+      0 0 0 $DIA_ESC \
+      "-k0 "     "$msg_use_the_part_table_from_sourcedisk"  \
+      "-k1 "     "$msg_ocs_param_k1"  \
+      "exit "    "$msg_exit" \
+      2>> $OCS_PARAM_TMP
+    fi
+    ;;
+  esac
+  if grep -Ew "exit" $OCS_PARAM_TMP &>/dev/null; then
+    echo "$msg_program_stop" | tee --append ${OCS_LOGFILE}
+    exit 1
+  fi
+  if LC_ALL=C grep -Ew -- "(-k1|-k2)" $OCS_PARAM_TMP &>/dev/null; then
+    # Option -k1 or -k2 is for different partition size, turn on -r and -icds by default
+    if [ -z "$(LC_ALL=C grep -Ew -- "-r" $OCS_PARAM_TMP)" ]; then
+      echo "Since the mode you choose might resize partition size, we turn on file system resize funtion automatically (-r)..."
+      echo " -r " >> $OCS_PARAM_TMP
+    fi
+    if [ -z "$(LC_ALL=C grep -Ew -- "-icds" $OCS_PARAM_TMP)" ]; then
+      echo "Since the mode you choose might resize partition size, we now enable option \"-icds\" to ignore the partition size checking in Partclone..."
+      echo "-icds ">> $OCS_PARAM_TMP
+    fi
+  fi
+
+  # Question about copy the log files to Clonezilla live USB drive. By default, no matter it's beginner or advanced mode, 
+  if [ -z "$put_log_usb" ]; then
+    $DIA --backtitle "$msg_nchc_free_software_labs" --title  \
+    "$msg_nchc_clonezilla | $msg_mode: $ocs_mode_prompt" --menu "$msg_put_log_usb_or_not \n$msg_choose_default_param_if_no_idea" \
+    0 0 0 $DIA_ESC \
+    "-plu "    "$msg_put_log_to_OCS_USB_drive" \
+    " "        "$msg_not_put_log_to_OCS_USB_drive" \
+    2>> $OCS_PARAM_TMP
+  else
+    case "$put_log_usb" in
+      yes) echo "-plu " >> $OCS_PARAM_TMP;;
+       no) echo " " >> $OCS_PARAM_TMP;;
+    esac
+  fi
+
+  # For both beginner and expert modes, if user has specified postaction, then we do not have to set it. Otherwise, ask it.
+  if [ -n "$postaction" ]; then
+    echo "-p $postaction " >> $OCS_PARAM_TMP
+  else
+    ocs_onthefly_param_postaction_after_clone $OCS_PARAM_TMP
+  fi
+
+  # Parse them
+  ocs_onthefly_all_opts="$(cat $OCS_PARAM_TMP)"
+  ocs_onthefly_all_opts="$(echo $ocs_onthefly_all_opts)"  # make it one line
+  
+  if [ "$reverse_connection" = "yes" ]; then
+    ocs_onthefly_all_opts="$ocs_onthefly_all_opts -rv"
+  fi
+
+  parse_ocs_onthefly_cmd_options $ocs_onthefly_all_opts
+  [ -f "$OCS_PARAM_TMP" ] && rm -f $OCS_PARAM_TMP
+} # end of set_ocs_onthefly_extra_param
+#
+check_source_and_target_type() {
+# check source and target type
+  if [ -n "$src_dev" -a "$src_dev" != "ask_user" ]; then
+    check_input_param $src_dev
+    ret=$?
+    case "$ret" in
+       3) source_type="disk" ;;
+       5) source_type="partition" ;;
+    esac
+  fi
+  if [ -n "$tgt_dev" -a "$tgt_dev" != "ask_user" ]; then
+    # We should set ocs_sr_type to "restore" so that check_input_param 
+    # won't check the file system on the bare block device of target disk.
+    # Otherwise if there is a file system on the target disk, it will be 
+    # treated as a "partition" in Clonezilla, and it will be mixed with 
+    # other clean target disks.
+    local ocs_sr_type_bak="$ocs_sr_type"
+    ocs_sr_type="restore"
+    check_input_param $tgt_dev
+    ret=$?
+    ocs_sr_type="$ocs_sr_type_bak"
+    case "$ret" in
+       3) target_type="disk" ;;
+       5) target_type="partition" ;;
+    esac
+  fi
+} # check_source_and_target_type
+#
+parse_ocs_onthefly_cmd_options() {
+# Parse command-line options
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -b|-batch|--batch|--batch-mode) shift; ocs_batch_mode="on"; export OCS_ONTHEFLY_BATCH_MODE="$ocs_batch_mode" ;;
+      -e1|--change-geometry)  
+              change_ntfs_boot_chs="on"
+              shift
+              # skip the -xx option, in case 
+              if [ -z "$(echo $1 |grep ^-.)" ]; then
+                ntfs_boot_partition=$1
+                shift
+              fi
+              [ -z "$ntfs_boot_partition" ] && USAGE && exit 1
+              ;;
+      -e2|--load-geometry-from-edd)
+  	    shift; use_HD_CHS_from_EDD_pref="yes" ;;
+      -l|--language)
+  	    shift
+              if [ -z "$(echo $1 |grep ^-.)" ]; then
+                # skip the -xx option, in case 
+  	      specified_lang="$1"
+  	      shift
+              fi
+              [ -z "$specified_lang" ] && USAGE && exit 1
+  	    ;;
+      -g|--grub-install)  
+              install_grub="on"
+              shift
+              if [ -z "$(echo $1 |grep ^-.)" ]; then
+                # skip the -xx option, in case 
+                grub_partition=$1
+                shift
+              fi
+              [ -z "$grub_partition" ] && USAGE && exit 1
+              ;;
+      -k0)    # Do nothing. Just an option to let us explain the action easier.
+              shift ;;
+      -k|--no-sfdisk) shift; create_part="no" ;;
+      -k1|--fdisk-proportion)  
+              shift
+              create_part="yes"
+              create_part_type="proportion"
+              ;;
+      -k2|--fdisk-manual)  
+              shift
+              create_part="yes"
+              create_part_type="manual"
+              ;;
+      -m|--no-boot-loader-clone) shift; CLONE_BOOT_LOADER="no" ;;
+      -s|--source-IP)
+              shift
+              if [ -z "$(echo $1 |grep ^-.)" ]; then
+                # skip the -xx option, in case 
+                SOURCE_IP=$1
+                shift
+              fi
+              [ -z "$SOURCE_IP" ] && USAGE && exit 1
+              ;;
+      -f|--source)
+              shift
+              while [ $# -gt 0 ] && ! echo $1 | grep -q "^-"; do
+		# No matter the input is like /dev/sda or sda, format it as sda
+		src_dev="$src_dev $(strip_leading_dev $1)"
+                shift
+              done
+              src_dev="$(echo $src_dev | sed -e "s/^ //g")"
+              [ -z "$src_dev" ] && USAGE && exit 1
+              ;;
+      -d|--destination|--target)
+              shift
+              while [ $# -gt 0 ] && ! echo $1 | grep -q "^-"; do
+		# No matter the input is like /dev/sda or sda, format it as sda
+		tgt_dev="$tgt_dev $(strip_leading_dev $1)"
+                shift
+              done
+              tgt_dev="$(echo $tgt_dev | sed -e "s/^ //g")"
+              [ -z "$tgt_dev" ] && USAGE && exit 1
+              ;;
+      -po|--port)
+              shift
+              if [ -z "$(echo $1 |grep ^-.)" ]; then
+                # skip the -xx option, in case 
+                NC_PORT=$1
+                shift
+              fi
+              [ -z "$NC_PORT" ] && USAGE && exit 1
+              ;;
+      -p|-pa|--postaction)  
+              shift
+              if [ -z "$(echo $1 |grep ^-.)" ]; then
+                # skip the -xx option, in case 
+                postaction="$1"
+                shift
+              fi
+              [ -z "$postaction" ] && USAGE && exit 1
+              ;;
+      -plu|--put-log-files-usb) put_log_usb="yes"; shift;;
+      -ps|--play-sound) ocs_play_sound="yes"; shift ;;
+      -t|--no-restore-mbr)  restore_mbr="no"; shift ;;
+      -t1|--restore-raw-mbr) restore_prebuild_mbr="yes"; shift ;;
+      -t2|--no-restore-ebr)  restore_ebr="no"; shift ;;
+      -q1|--force-to-use-dd) FORCE_TO_USE_DD="yes"; shift ;;
+      --net-filter)
+              shift
+              if [ -z "$(echo $1 |grep ^-.)" ]; then
+                # skip the -xx option, in case 
+  	        net_filter=$1
+                shift
+              fi
+  	      [ -z "$net_filter" ] && USAGE && exit 1
+  	      ;;
+      -np|--net-pipe)
+              shift
+              if [ -z "$(echo $1 |grep ^-.)" ]; then
+                # skip the -xx option, in case 
+  	        ONTHEFLY_NET_PIPE=$1
+                shift
+              fi
+  	    [ -z "$ONTHEFLY_NET_PIPE" ] && USAGE && exit 1
+  	    ;;
+      -um|--user-mode)
+              shift
+              # skip the -xx option, in case 
+              if [ -z "$(echo $1 |grep ^-.)" ]; then
+                ocs_user_mode="$1"
+                shift
+              fi
+              [ -z "$ocs_user_mode" ] && USAGE && exit 1
+  	    ;;
+      -bm|--beginner-mode) shift; ocs_user_mode="beginner";;
+      -em|--expert-mode) shift; ocs_user_mode="expert";;
+      -a|--server) shift; STATUS="clone_server";;
+      -r|--resize-partition) shift; resize_partition="on";;
+      -o|--load-geometry) shift; load_HD_CHS_from_img="yes";;
+      -nogui|--nogui) shift; nogui="on";;
+      -x|--interactive) shift; ocs_onthefly_mode="interactive";; 
+      -j2|--clone-hidden-data) shift; clone_hidden_data="yes";;
+      -rescue|--rescue) shift; rescue_mode="on";;
+      -irhr|--irhr) shift; do_rm_hardware_record="no";;
+      -rvds|--rvds|-rvd|--rvd) shift; rm_src_ntfs_vol_dirty_flag="yes"; rm_ntfs_vol_dirty_flag="yes";;
+      -rvdd|--rvdd) shift; rm_dest_ntfs_vol_dirty_flag="yes";;
+      -irvdd|--irvdd|-irvd|--irvd) shift; rm_dest_ntfs_vol_dirty_flag="no";;
+      -ius|--ius) shift; do_update_syslinux="no";;
+      -iui|--iui) shift;do_update_initrd="no";;
+      -icds|--ignore-chk-dsk-size-pt) shift; chk_tgt_disk_size_bf_mk_pt="no";;
+      -iefi|--ignore-update-efi-nvram) shift; update_efi_nvramt="no";;
+      -sfsck|--skip-fsck-src-part) shift; 
+                                   fsck_src_part_intr="no"
+                                   fsck_src_part_auto="no";;
+      -fsck-src-part|--fsck-src-part|-fsck) shift; fsck_src_part_intr="yes";;
+      -fsck-src-part-y|--fsck-src-part-y|-fsck-y) shift; fsck_src_part_auto="yes";;
+      -cmf|--chk-chksum-for-files-in-dev) shift; chksum_for_files_in_dev="yes" ;;
+      -ro|--remote-clone-only) shift; show_remote_menu_in_ocs_onthefly="yes";;
+      -lo|--local-clone-only)  shift; show_local_menu_in_ocs_onthefly="yes";;
+      -kn|--keep-netpipe) shift; keep_netpipe="yes";;
+      -edio|--enable-direct-io) shift; enable_dio="yes";;
+      -rv|--reverse-connection) shift; reverse_connection="yes"; export reverse_connection;;
+      -v|--verbose) shift; verbose="on";;
+      -uoab|--use-ocs-alias-blkdev) shift; use_ocs_alias_blkdev="yes";;
+      -ruoab|--reset-use-ocs-alias-blkdev) shift; reset_use_ocs_alias_blkdev; exit 0;;
+      -sro|--source-read-only|--source-dev-armour) shift; source_dev_armour="enable";;
+      -nsro|--no-source-read-only|--skip-source-read-only|--disable-source-dev-armour) shift; source_dev_armour="disable";;
+      -*)     echo "${0}: ${1}: invalid option" >&2
+              USAGE >& 2
+              exit 2 ;;
+      *)      break ;;
+    esac
+  done
+
+  [ -z "$ONTHEFLY_NET_PIPE" ] && ONTHEFLY_NET_PIPE="$ONTHEFLY_NET_PIPE_DEFAULT"
+
+  if [ "$reverse_connection" = "yes" ]; then
+    if [ -z "$STATUS" ]; then
+      STATUS="clone_client"
+    fi
+    if [ "$STATUS" = "clone_client" -a -z "$SOURCE_IP" ]; then
+      SOURCE_IP="LISTENER"
+    fi
+  else
+    if [ -n "$SOURCE_IP" -a -z "$STATUS" ]; then
+      STATUS="clone_client"
+    fi
+  fi
+} # End of parse_ocs_onthefly_cmd_options
+# 
+remove_src_dest_etc_opt() {
+  # Function to remove -f dev -d dev, and keep the rest of opttions for ocs-sr in restoring mode
+  # More options should not be passed to ocs-sr, e.g., -rvd, -p x (force to run -p true), -rv
+  local left_opt
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -a|--server) shift;;
+      -f|--source) 
+              shift
+              while [ $# -gt 0 ] && ! echo $1 | grep -q "^-"; do
+                shift
+              done
+              ;;
+      -d|--destination|--target)
+              shift
+              while [ $# -gt 0 ] && ! echo $1 | grep -q "^-"; do
+                shift
+              done
+              ;;
+      -po|--port)
+              shift
+              if [ -z "$(echo $1 |grep ^-.)" ]; then
+                shift
+              fi
+              ;;
+      -p|-pa|--postaction)  shift; [ -z "$(echo $1 |grep ^-.)" ] && shift;;
+      -rvds|--rvds|-rvd|--rvd)  shift;;
+      -rv|--reverse-connection) shift;;
+      *)      left_opt="$left_opt $1"; shift;;
+    esac
+  done
+  echo $left_opt
+} # end of remove_src_dest_etc_opt
+#
+clean_tmp_dirs() {
+  if [ "$STATUS" = "clone_server" ]; then
+    [ -d "$hd_src_tmp" -a -n "$(echo $hd_src_tmp | grep "ocs_onthefly")" ] && rm -rf $hd_src_tmp
+  elif [ "$STATUS" = "clone_client" ]; then
+    [ -d "$hd_tgt_tmp" -a -n "$(echo $hd_tgt_tmp | grep "ocs_onthefly")" ] && rm -rf $hd_tgt_tmp
+  fi
+  [ -d "$local_tmp" -a -n "$(echo $local_tmp | grep "ocs_onthefly")" ] && rm -rf $local_tmp
+} # end of clean_tmp_dirs
+#
+do_fsck_in_source_dev_if_assigned() {
+  local fsck_extra_opt part_fs src_p
+  if [ "$mode" = "local" -o "$STATUS" = "clone_server" ]; then
+    if [ "$fsck_src_part_auto" = "yes" ]; then
+      # It's auto (actually say "yes" to all), so we add "-y" for fsck.
+      fsck_extra_opt="-y"
+    fi
+    if [ "$fsck_src_part_intr" = "yes" -o \
+	 "$fsck_src_part_auto" = "yes" ]; then
+     case "$source_type" in
+      partition)
+         for i in $src_dev; do
+           part_fs="$(grep -Ew "/dev/$i" $src_pt_info | awk -F" " '{print $2}')"
+           if [ -z "$part_fs" ]; then
+              [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+  	      echo "No file system was found in /dev/$i! Skip fsck." | tee --append $OCS_LOGFILE
+              [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+           else
+	      fsck_partition $part_fs /dev/$i $fsck_extra_opt
+           fi
+         done
+         ;;
+      disk)
+         echo $msg_delimiter_star_line
+         for idisk in $source_hd; do
+           BACKUP_DEVS=""
+           echo "Searching for data partition(s) in source disk: $idisk ..." | tee --append $OCS_LOGFILE
+           get_known_partition_proc_format $idisk data # get BACKUP_DEVS
+           for src_p in $BACKUP_DEVS; do
+             part_fs="$(grep -Ew "/dev/$src_p" $src_pt_info | awk -F" " '{print $2}')"
+             if [ -z "$part_fs" ]; then
+                [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+                echo "No file system was found in /dev/$src_p! Skip fsck." | tee --append $OCS_LOGFILE
+                [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+             else
+	        fsck_partition $part_fs /dev/$src_p $fsck_extra_opt
+             fi
+           done
+         done
+         ;;
+     esac
+    fi
+  fi
+} # end of do_fsck_in_source_dev_if_assigned
+#
+do_rm_ntfs_vol_dirty_flag_in_source_dev_if_assigned() {
+  local src_p part_fs
+  local rm_src_flag="${rm_src_ntfs_vol_dirty_flag:-$rm_ntfs_vol_dirty_flag}"
+  if [ "$rm_src_flag" = "no" ]; then
+    # Not enabled. Skip this.
+    return 0
+  fi
+  if [ "$mode" = "local" -o "$STATUS" = "clone_server" ]; then
+    case "$source_type" in
+     partition)
+        for i in $src_dev; do
+          part_fs="$(grep -Ew "/dev/$i" $src_pt_info | awk -F" " '{print $2}')"
+          if [ -z "$part_fs" ]; then
+             [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+             echo "No file system was found in /dev/$i! Skip removing NTFS volume dirty flag." | tee --append $OCS_LOGFILE
+             [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+          elif [ "$part_fs" = "ntfs" ]; then
+             clear_ntfs_volume_dirty_flag $i
+          else
+             echo "Not a NTFS file system in /dev/$i! Skip removing NTFS volume dirty flag." | tee --append $OCS_LOGFILE
+          fi
+        done
+        ;;
+     disk)
+        echo $msg_delimiter_star_line
+        for idisk in $source_hd; do
+          BACKUP_DEVS=""
+          echo "Searching for data partition(s) in source disk: $idisk ..." | tee --append $OCS_LOGFILE
+          get_known_partition_proc_format $idisk data # get BACKUP_DEVS
+          for src_p in $BACKUP_DEVS; do
+            part_fs="$(grep -Ew "/dev/$src_p" $src_pt_info | awk -F" " '{print $2}')"
+            if [ -z "$part_fs" ]; then
+               [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+               echo "No file system was found in /dev/$src_p! Skip removing NTFS volume dirty flag." | tee --append $OCS_LOGFILE
+               [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+            elif [ "$part_fs" = "ntfs" ]; then
+               clear_ntfs_volume_dirty_flag $src_p
+            else
+	       echo "Not a NTFS file system in /dev/$src_p! Skip removing NTFS volume dirty flag." | tee --append $OCS_LOGFILE
+            fi
+          done
+        done
+        ;;
+    esac
+  fi
+} # end of do_rm_ntfs_vol_dirty_flag_in_source_dev_if_assigned
+#
+disk_to_local_disk_dia_des() {
+  disk_to_local_disk_msg_1="disk_to_local_disk"
+  disk_to_local_disk_msg_2="$(rep_whspc_w_udrsc "$msg_disk_to_local_disk")"
+} # end of disk_to_local_disk_dia_des
+#
+disk_to_remote_disk_dia_des() {
+  disk_to_remote_disk_msg_1="disk_to_remote_disk"
+  disk_to_remote_disk_msg_2="$(rep_whspc_w_udrsc "$msg_disk_to_remote_disk")"
+} # end of disk_to_remote_disk_dia_des
+#
+part_to_local_part_dia_des() {
+  part_to_local_part_msg_1="part_to_local_part"
+  part_to_local_part_msg_2="$(rep_whspc_w_udrsc "$msg_part_to_local_part")"
+} # end of part_to_local_part_dia_des
+#
+part_to_remote_part_dia_des() {
+  part_to_remote_part_msg_1="part_to_remote_part"
+  part_to_remote_part_msg_2="$(rep_whspc_w_udrsc "$msg_part_to_remote_part")"
+} # end of part_to_remote_part_dia_des
+#
+ask_ocs_onthefly_conn_mode_for_source() {
+  # Ask about connection mode for the source machine
+  local TMP="$(mktemp /tmp/ocs-server.XXXXXX)"
+  local tgt_default ask_ ans_ conn_mode
+  trap "[ -f \"$TMP\" ] && rm -f $TMP" HUP INT QUIT TERM EXIT
+
+  $DIA --backtitle "$msg_nchc_free_software_labs" --title "$msg_connection_mode" \
+  --menu "$msg_choose_conn_mode_for_source" \
+  0 0 0 \
+  "direct"  "$msg_conn_mode_direct_src" \
+  "reverse" "$msg_conn_mode_reverse_src" \
+  2> $TMP
+  conn_mode="$(cat $TMP)"
+  [ -f "$TMP" ] && rm -f $TMP
+
+  if [ "$conn_mode" = "reverse" ]; then
+    reverse_connection="yes"
+    export reverse_connection
+    tgt_default=""
+    ask_="true"
+    while [ "$ask_" = "true" ]; do
+      $DIA --backtitle "$msg_nchc_free_software_labs" --title  \
+      "$msg_destination_IP" --inputbox "$msg_enter_dest_ip_or_FQDN" \
+      0 0 $tgt_default $DIA_ESC \
+      2> $TMP
+      SOURCE_IP="$(cat $TMP)"
+      if [ -z "$SOURCE_IP" ]; then
+        $DIA --backtitle "$msg_nchc_free_software_labs" --title "$msg_nchc_clonezilla" \
+        --yesno "$msg_must_input_dest_ip\n$msg_do_u_want_to_do_it_again" 0 0
+        ans_="$?"
+        case "$ans_" in
+          0) # yes is chosen
+             ask_="true";;
+          1|255) # no is chosen
+             echo "$msg_program_stop!" | tee -a ${OCS_LOGFILE}
+             [ -f "$TMP" ] && rm -f $TMP
+             exit 1;;
+        esac
+      else
+        # Got the one we want
+        ask_="false"
+      fi
+    done
+    [ -f "$TMP" ] && rm -f $TMP
+    if [ -z "$SOURCE_IP" ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "$msg_must_input_dest_ip" | tee -a ${OCS_LOGFILE}
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      echo "$msg_program_stop!" | tee -a ${OCS_LOGFILE}
+      exit 1
+    fi
+    echo "Destination IP is: $SOURCE_IP" | tee -a ${OCS_LOGFILE}
+  else
+    reverse_connection="no"
+    export reverse_connection
+  fi
+} # end of ask_ocs_onthefly_conn_mode_for_source
+#
+ask_ocs_onthefly_srv_ip() {
+  # Ask about connection mode: direct or reverse
+  local TMP="$(mktemp /tmp/ocs-client.XXXXXX)"
+  local srv_default ask_ ans_ conn_mode
+  trap "[ -f "$TMP" ] && rm -f $TMP" HUP INT QUIT TERM EXIT
+
+  $DIA --backtitle "$msg_nchc_free_software_labs" --title "$msg_connection_mode" \
+  --menu "$msg_choose_conn_mode_for_dest" \
+  0 0 0 \
+  "direct"  "$msg_conn_mode_direct_dest" \
+  "reverse" "$msg_conn_mode_reverse_dest" \
+  2> $TMP
+  conn_mode="$(cat $TMP)"
+  [ -f "$TMP" ] && rm -f $TMP
+
+  if [ "$conn_mode" = "reverse" ]; then
+    reverse_connection="yes"
+    export reverse_connection
+    SOURCE_IP="LISTENER"
+    echo "Using reverse-connection mode. This machine will listen for incoming connection." | tee -a ${OCS_LOGFILE}
+  else
+    reverse_connection="no"
+    export reverse_connection
+    srv_default=""
+    ask_="true"
+    while [ "$ask_" = "true" ]; do
+      $DIA --backtitle "$msg_nchc_free_software_labs" --title  \
+      "Device cloning server" --inputbox "$msg_ip_address_or_FQDN_of_server: Device cloning server" \
+      0 0 $srv_default $DIA_ESC \
+      2> $TMP
+      SOURCE_IP="$(cat $TMP)"
+      if [ -z "$SOURCE_IP" ]; then
+        $DIA --backtitle "$msg_nchc_free_software_labs" --title "$msg_nchc_clonezilla" \
+        --yesno "$msg_you_must_input_a_server\n$msg_do_u_want_to_do_it_again" 0 0
+        ans_="$?"
+        case "$ans_" in
+          0) # yes is chosen
+             ask_="true";;
+          1) # no is chosen
+             echo "$msg_program_stop!" | tee -a ${OCS_LOGFILE}
+             [ -f "$TMP" ] && rm -f $TMP
+             exit 1;;
+        esac
+      else
+        # Got the one we want
+        ask_="false"
+      fi
+    done
+    [ -f "$TMP" ] && rm -f $TMP
+    if [ -z "$SOURCE_IP" ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "No device cloning server was assigned or found!" | tee -a ${OCS_LOGFILE}
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      echo "$msg_program_stop!" | tee -a ${OCS_LOGFILE}
+      exit 1
+    fi
+    echo "Device cloning server is: $SOURCE_IP" | tee -a ${OCS_LOGFILE}
+  fi
+} # end of ask_ocs_onthefly_srv_ip
+#
+ask_ocs_onthefly_dest_dev() {
+  local TMP dev_action ANS_TMP
+  # Ask restoring type first so that we can choose disk or parts.
+  TMP=$(mktemp /tmp/menu.XXXXXX)
+  trap "[ -f "$TMP" ] && rm -f $TMP" HUP INT QUIT TERM EXIT
+  $DIA \
+  --backtitle "$msg_nchc_title" \
+  --title "$msg_start_clonezilla_mode" \
+  --menu "$msg_clonezilla_is_free_and_no_warranty\n$msg_choose_mode:" 0 0 0 \
+  "restoredisk" "$msg_clonezilla_restore_disk" \
+  "restoreparts" "$msg_clonezilla_restore_parts" \
+  2> $TMP
+  dev_action=$(cat $TMP)
+  [ -f "$TMP" ] && rm -f $TMP
+
+  # choose the only dev we want
+  case "$dev_action" in
+   "restoredisk")
+      get_target_hd_name_from_local_machine "$msg_local_target_disk \n$msg_linux_disk_naming $msg_press_space_to_mark_selection" "checklist"
+      # check if the device exists
+      ANS_TMP=`mktemp /tmp/ocs_chkdev.XXXXXX`
+      trap "[ -f "$ANS_TMP" ] && rm -f $ANS_TMP" HUP INT QUIT TERM EXIT
+      check_if_input_device_exist $ANS_TMP $target_hd 
+      tgt_dev="$(cat $ANS_TMP | tr -d \")"
+      [ -f "$ANS_TMP" ] && rm -f $ANS_TMP
+      if [ "$use_ocs_alias_blkdev" = "yes" ]; then
+        tgt_dev="$target_hd_ad"
+      fi
+      ;;
+   "restoreparts")
+      get_target_parts_name_from_local_machine "$msg_choose_the_parts_to_restore \n$msg_linux_parts_MS_mapping" "checklist"
+      # check if the device exists
+      ANS_TMP=`mktemp /tmp/ocs_chkdev.XXXXXX`
+      trap "[ -f "$ANS_TMP" ] && rm -f $ANS_TMP" HUP INT QUIT TERM EXIT
+      check_if_input_device_exist $ANS_TMP $target_parts
+      # we have to remove " (comes with checklist in dialog) so that for loop
+      # will work (Specially for FC3/4...)
+      tgt_dev="$(cat $ANS_TMP | tr -d \")"
+      [ -f "$ANS_TMP" ] && rm -f $ANS_TMP
+      if [ "$use_ocs_alias_blkdev" = "yes" ]; then
+        tgt_dev="$target_parts_ad"
+      fi
+      ;;
+  esac
+} # end of ask_ocs_onthefly_dest_dev
+#
+convert_serialno_to_blkdev(){
+  local srl_no_="$1"
+  # Only one input device will be mapped since for ocs-onthefly this is the case.
+  # Ouput the variable $blk_dev
+
+  # Format the input SERIALNO= to be uppercase
+  srl_no_="$(echo $srl_no_ | sed -r -e "s/serialno=/SERIALNO=/gi")"
+  if [ -n "$(echo "$srl_no_" | grep -Ei "^SERIALNO=")" ]; then
+    blk_dev=""
+    # E.g., SERIALNO="36000c292124c4d6554f924089bd9b83a"
+    get_block_dev_from_SERIALNO $srl_no_   # we will get blk_dev
+    if [ -n "$blk_dev" ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+      echo "Found $srl_no_ is device: $blk_dev"
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    fi
+  fi
+} # end of convert_serialno_to_blkdev
+
+########################
+##### MAIN PROGRAM #####
+########################
+force_TERM_as_linux_if_necessary
+
+#
+check_if_root
+disable_stdin_non_blocking_mode
+
+# PARTIMAGE_RESTORE_OPT & PARTIMAGE_SAVE_OPT will put into partimage command options
+PARTIMAGE_RESTORE_OPT=
+PARTIMAGE_SAVE_OPT=
+STATUS=
+ocs_onthefly_mode=""
+# Some default setting.
+rescue_mode="off"
+ocs_batch_mode="off"
+export OCS_ONTHEFLY_BATCH_MODE="$ocs_batch_mode"
+install_grub="off"
+grub_partition="auto" 
+change_ntfs_boot_chs="off"
+ntfs_boot_partition="auto"
+use_HD_CHS_from_EDD_pref="no"
+create_part="yes" 
+CLONE_BOOT_LOADER="yes" 
+resize_partition="off" 
+load_HD_CHS_from_img="no" 
+nogui="off" 
+verbose="off" 
+clone_hidden_data="no"
+sfdisk_opt="--force"
+# Default to remove the udev MAC address records on the restored GNU/Linux
+do_rm_hardware_record="yes"
+# Default to run ocs-update-syslinux to update the syslinux files (ldlinux.sys, *.c32 and *.bin)
+do_update_syslinux="yes"
+# Flag to check target disk size before creating partition table
+chk_tgt_disk_size_bf_mk_pt="yes"
+# Flag to update EFI NVRAM after restoring a disk
+update_efi_nvram="yes"
+
+# Clean the previous saved env so if ocs-onthefly is cancelled, won't read the previous env and reboot/poweroff.
+rm -f /var/lib/clonezilla/ocs-vars
+
+# Create log dir
+mkdir -p $ocs_log_dir
+
+# Rotate the log file
+ocs_log_rotate $OCS_LOGFILE
+ocs_log_rotate $PARTCLONE_LOG
+
+#
+echo "Starting $0 at $(LC_ALL=C date +%F' '%T' '%Z)..." | tee --append ${OCS_LOGFILE}
+
+#
+ocs_onthefly_all_opts="$*"
+parse_ocs_onthefly_cmd_options $ocs_onthefly_all_opts
+
+ask_and_load_lang_set $specified_lang
+
+# check DIA
+check_DIA_set_ESC $DIA
+
+# Turn off swap/LVM2/MDRAID, unlock the busy partitions.
+turn_off_swap_LVM2_MDRAID
+
+# Convert assigned SERIALNO device to block device name
+if [ -n "$(echo "$src_dev" | grep -Ei "SERIALNO=")" ]; then
+  src_dev_tmp=""
+  for i in $src_dev; do
+    convert_serialno_to_blkdev $i
+    src_dev_tmp="$src_dev_tmp $blk_dev"
+  done
+  src_dev="$(echo $src_dev_tmp | sed -e "s/^ //g")"
+elif [ -n "$(echo "$src_dev" | grep -E "ocs-?d*")" ]; then
+  src_dev_tmp=""
+  for i in $src_dev; do
+    # Mapping the reserved ocs block device name to Linux kernel block device name
+    src_dev_tmp="$src_dev_tmp $(get_mapped_kernel_or_ocs_blkname "$i")"
+  done
+  src_dev="$(echo $src_dev_tmp | sed -e "s/^ //g")"
+fi
+
+if [ -n "$(echo "$tgt_dev" | grep -Ei "SERIALNO=")" ]; then
+  tgt_dev_tmp=""
+  for i in $tgt_dev; do
+    convert_serialno_to_blkdev $i
+    tgt_dev_tmp="$tgt_dev_tmp $blk_dev"
+  done
+  tgt_dev="$(echo $tgt_dev_tmp | sed -e "s/^ //g")"
+elif [ -n "$(echo "$tgt_dev" | grep -E "ocs-?d*")" ]; then
+  tgt_dev_tmp=""
+  for i in $tgt_dev; do
+    # Mapping the reserved ocs block device name to Linux kernel block device name
+    tgt_dev_tmp="$tgt_dev_tmp $(get_mapped_kernel_or_ocs_blkname "$i")"
+  done
+  tgt_dev="$(echo $tgt_dev_tmp | sed -e "s/^ //g")"
+fi
+
+#
+if [ "$ocs_onthefly_mode" = "interactive" ]; then
+  [ -z "$ocs_user_mode" ] && ask_if_beginner_or_expert_mode
+  get_onthefly_input_param      # get src_dev, tgt_dev, for example.
+  check_source_and_target_type
+  set_ocs_onthefly_extra_param $ocs_mode_prompt # get ocs_onthefly_all_opts
+  [ -n "$tgt_dev" ] && tgt_dev_opt="-d $tgt_dev"
+  [ "$STATUS" = "clone_server" ] && net_clone_opt="-a"
+  run_again_fname="/tmp/ocs-onthefly-`date +%F-%H-%M`"
+  > $run_again_fname
+  ocs_onthefly_cmd="$0 $ocs_onthefly_all_opts $net_clone_opt -f $src_dev $tgt_dev_opt"
+  if [ "$reverse_connection" = "yes" -a -n "$SOURCE_IP" ]; then
+    ocs_onthefly_cmd="$ocs_onthefly_cmd -s $SOURCE_IP"
+  fi
+  [ "$BOOTUP" = "color" ] && $SETCOLOR_SUCCESS
+  echo PS. $msg_run_drbl_ocs_again_cmd | tee --append ${OCS_LOGFILE}
+  echo $ocs_onthefly_cmd | tee -a ${OCS_LOGFILE}
+  output_run_again_script "$ocs_onthefly_cmd" "$run_again_fname"
+  echo "$msg_ocs_sr_again_command_saved_filename: $run_again_fname"
+  [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+  [ -e "$run_again_fname" ] && chmod 755 $run_again_fname
+  echo $msg_delimiter_star_line | tee --append ${OCS_LOGFILE}
+  if [ "$ocs_batch_mode" != "on" ]; then
+    disable_stdin_non_blocking_mode
+    echo -n "$msg_press_enter_to_continue "
+    read
+  fi
+else
+  check_source_and_target_type
+fi
+
+if [ "$source_type" = "partition" ]; then
+  local shd_chk="" thd_chk=""
+  [ -n "$src_dev" -a "$src_dev" != "ask_user" ] && shd_chk="$(get_diskname $src_dev)"
+  [ -n "$tgt_dev" -a "$tgt_dev" != "ask_user" ] && thd_chk="$(get_diskname $tgt_dev)"
+  if [ -n "$shd_chk" -a -n "$thd_chk" -a "$shd_chk" = "$thd_chk" ]; then
+    # Same disk partition cloning (e.g., nvme0n1p4 -> nvme0n1p7)
+    if [ "$create_part_type" = "proportion" -o "$create_part_type" = "manual" ] || echo " $ocs_onthefly_all_opts " | grep -Eq "[[:space:]]+-k0[[:space:]]+|[[:space:]]+--fdisk-proportion[[:space:]]+|[[:space:]]+--fdisk-manual[[:space:]]+"; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+      echo "Source and destination partitions are on the same disk ($thd_chk). Partition table will NOT be recreated to prevent erasing the parent disk. Option -k is enforced." | tee --append ${OCS_LOGFILE}
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    fi
+    create_part="no"
+    create_part_type=""
+  else
+    # Different disks partition cloning (e.g. sdc1 -> sdd1)
+    # If no partition creation option was explicitly specified (-k0, -k1, -k2, -k), default to -k
+    if [ "$create_part_type" != "proportion" -a "$create_part_type" != "manual" ] && ! echo " $ocs_onthefly_all_opts " | grep -Eq "[[:space:]]+(-k|-k0|-k1|-k2|--no-sfdisk|--fdisk-proportion|--fdisk-manual)[[:space:]]+"; then
+      create_part="no"
+    fi
+  fi
+fi
+
+#
+if [ -n "$STATUS" ]; then
+  # It's in network clone mode
+  if [ "$STATUS" = "clone_server" ]; then
+    [ -z "$src_dev" ] && clean_tmp_dirs && USAGE && exit 1
+  elif [ "$STATUS" = "clone_client" ]; then
+    network_config_if_necessary
+    if [ "$SOURCE_IP" = "ask_user" ]; then
+      ask_ocs_onthefly_srv_ip
+    fi
+    if [ "$tgt_dev" = "ask_user" ]; then
+      ask_ocs_onthefly_dest_dev
+    fi
+    [ -z "$tgt_dev" -o -z "$SOURCE_IP" ] && clean_tmp_dirs && USAGE && exit 1
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_WARNING
+    echo "Source machine: $SOURCE_IP"
+    echo "Destination device on this machine: $tgt_dev"
+    [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+    if [ "$ocs_batch_mode" = "off" ]; then
+      disable_stdin_non_blocking_mode
+      echo -n "$msg_press_enter_to_continue..."
+      read
+    fi
+  fi
+  #
+  echo "$msg_delimiter_star_line"
+  mode="network"
+  my_ip="$(LC_ALL=C get-all-nic-ip -i 2>/dev/null)"
+  echo "$msg_my_IP_in_drbl_env: $my_ip"
+else
+  # It's in local clone mode
+  if [ -z "$src_dev" -o -z "$tgt_dev" ]; then 
+    clean_tmp_dirs
+    USAGE 
+    exit 1
+  fi
+  #
+  echo "$msg_delimiter_star_line"
+  mode="local"
+fi
+# //NOTE// ask_user might be used for SOURCE_IP and tgt_dev in the command line options.
+# Hence we have to replace them after they are inputted.
+ocs_onthefly_all_opts="$(echo $ocs_onthefly_all_opts | sed \
+	                 -r -e "s/-s ask_user/-s $SOURCE_IP/g" \
+	                 -r -e "s/--source-IP ask_user/--source-IP $SOURCE_IP/g" \
+			 -r -e "s/-d ask_user/-d $tgt_dev/g" \
+			 -r -e "s/--destination ask_user/--destination $tgt_dev/")"
+opt_for_ocs_sr_restore_this_run="$(remove_src_dest_etc_opt $ocs_onthefly_all_opts)"
+if [ "$source_type" = "partition" ]; then
+  local shd_chk="" thd_chk=""
+  [ -n "$src_dev" -a "$src_dev" != "ask_user" ] && shd_chk="$(get_diskname $src_dev)"
+  [ -n "$tgt_dev" -a "$tgt_dev" != "ask_user" ] && thd_chk="$(get_diskname $tgt_dev)"
+  if [ -n "$shd_chk" -a -n "$thd_chk" -a "$shd_chk" = "$thd_chk" ]; then
+    # Same disk partition clone: strictly forbid recreating partition table on the same disk
+    opt_for_ocs_sr_restore_this_run="$(echo " $opt_for_ocs_sr_restore_this_run " | sed -r -e 's/[[:space:]]+(-k0|-k1|-k2|--fdisk-proportion|--fdisk-manual)[[:space:]]+/ /g' -e 's/[[:space:]]+-k[[:space:]]+/ /g' -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//')"
+    opt_for_ocs_sr_restore_this_run="-k $opt_for_ocs_sr_restore_this_run"
+  else
+    # Different disks partition clone:
+    # If -k1, -k2, -k0, or -k was explicitly given, preserve it!
+    # If none of them was specified, default to -k to avoid unintentional partition table creation.
+    if ! echo " $opt_for_ocs_sr_restore_this_run " | grep -Eq "[[:space:]]+(-k|-k0|-k1|-k2|--no-sfdisk|--fdisk-proportion|--fdisk-manual)[[:space:]]+"; then
+      opt_for_ocs_sr_restore_this_run="-k $opt_for_ocs_sr_restore_this_run"
+    fi
+  fi
+  if [ "$mode" = "local" ]; then
+    # For local part to part, no matter "-f disk/part" (source device) is 
+    # got from interactive mode or from command line option, we should add it
+    # so that later ocs-sr can have it. This is because in some cases local part
+    # to part don't need to or can not convert the image, 
+    # or it's useless to convert the image. e.g., sda1 -> sda5
+    # While for local disk to disk, the image will be converted, and a tag file
+    # "device_name_converted.info" is added to save the original disk, 
+    # and from its content ($orig_dev) we can find the source device.
+    opt_for_ocs_sr_restore_this_run="$opt_for_ocs_sr_restore_this_run -f \"$src_dev\""
+  fi
+fi
+echo "opt_for_ocs_sr_restore_this_run: $opt_for_ocs_sr_restore_this_run"
+
+# Boot parameter ocs_overwrite_postaction has higher priority than the action assigned by option "-p".
+overwrite_postaction_if_assigned clone
+
+pre_checking
+
+case "$mode" in
+  local)
+    if [ "$source_type" != "$target_type" ]; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "$msg_different_type_of_input_devs ($src_dev to $tgt_dev)! $msg_program_stop!" | tee --append ${OCS_LOGFILE}
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      clean_tmp_dirs
+      exit 1
+    fi
+    ;;
+  network)
+    NC_LOCAL_PORT_OPT=
+    [ -z "$NC_PORT" ] && NC_PORT="$NC_PORT_DEFAULT"
+    # The NC port for target machine to notify the server
+    JOB_NOTIFY_PORT=$((NC_PORT + 1))
+    # Advance 3 for the next. For nuttcp both -P and -p are required so at least we need to increase 2.
+    NC_PORT=$((NC_PORT + 3))
+    netcat_nuttcp_check
+    set_onthefly_net_filter_program
+    # clean the stalled partimage and netcat process
+    if [ "$keep_netpipe" = "no" ]; then
+      kill_clone_prog_nc_process
+    fi
+    ;;
+esac
+
+
+# Convert partition to disk (Ex. hda1 -> hda) if it's necessary
+if [ -n "$src_dev" ]; then
+  source_hd=""
+  for i in $src_dev; do
+    source_hd="$source_hd $(get_diskname $i)"
+  done
+  source_hd="$(echo $source_hd | sed -e "s/^ //g")"
+fi
+if [ -n "$tgt_dev" ]; then
+  target_hd=""
+  for i in $tgt_dev; do
+    target_hd="$target_hd $(get_diskname $i)"
+  done
+  target_hd="$(echo $target_hd | sed -e "s/^ //g")"
+fi
+
+if [ "$mode" = "local" -o "$STATUS" = "clone_server" ]; then
+  # Check if source device contains ZFS filesystem in the beginning
+  if [ "$OCS_ZFS_WARNED" != "yes" ] && is_zfs_in_dev_list "$src_dev $source_hd"; then
+    warn_zfs_testing_feature
+    export OCS_ZFS_WARNED="yes"
+  fi
+  for i in $source_hd; do
+    if is_disk_without_part_and_fs /dev/$i; then
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
+      echo "Source disk /dev/$i does not have any partition. Clonezilla does not support this type of source disk." | tee --append ${OCS_LOGFILE}
+      [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
+      echo "$msg_delimiter_star_line"
+      echo "The layout of /dev/$i:"
+      LC_ALL=C parted -s /dev/$i print
+      echo "$msg_program_stop." | tee --append ${OCS_LOGFILE}
+      copy_error_log
+      exit 1
+    fi
+  done
+fi
+
+echo "$msg_delimiter_star_line"
+# turn on DMA and turn off swap/LVM.
+screen_not_blank
+for i in $target_hd; do
+  [ -n "$i" ] && turn_on_hd_dma /dev/$i
+done
+
+echo "$msg_delimiter_star_line" | tee --append ${OCS_LOGFILE}
+# Check and resolve source device armour conflict with source-modifying options before confirmation
+if [ "$mode" = "local" -o "$STATUS" = "clone_server" ]; then
+  check_and_resolve_source_dev_armour_conflict || exit 1
+fi
+
+# confirm first
+confirm_do_it_in_target_dev
+
+if [ "$mode" = "local" -o "$STATUS" = "clone_server" ]; then
+  # prepare the pseudo image for the source device
+  hd_src_tmp="$(mktemp -d /tmp/ocs_onthefly_src.XXXXXX)"
+  prepare_src_dev_pseudo_img
+  # dev-fs.list is got when ocs-sr save an image which is run in prepare_src_dev_pseudo_img.
+  src_pt_info="$hd_src_tmp/$d2d_psuedo_img/dev-fs.list"
+elif [ "$STATUS" = "clone_client" ]; then
+  hd_tgt_tmp="$(mktemp -d /tmp/ocs_onthefly_tgt.XXXXXX)"
+fi
+
+case "$mode" in
+  network)
+    if [ "$reverse_connection" = "yes" ]; then
+      show_target_machine_prompt
+    fi
+    prepare_network_clone_dev_info
+    ;;
+esac
+
+# Set/Reset init values for partclone
+PARTCLONE_SAVE_OPT="$PARTCLONE_SAVE_OPT_INIT"
+PARTCLONE_RESTORE_OPT="$PARTCLONE_RESTORE_OPT_INIT"
+PARTCLONE_SAVE_OPT_DD="$PARTCLONE_SAVE_OPT_DD_INIT"
+PARTCLONE_RESTORE_OPT_DD="$PARTCLONE_RESTORE_OPT_DD_INIT"
+if [ "$nogui" = "off" ]; then
+  PARTCLONE_SAVE_OPT="$PARTCLONE_SAVE_OPT -N"
+  PARTCLONE_RESTORE_OPT="$PARTCLONE_RESTORE_OPT -N"
+  PARTCLONE_SAVE_OPT_DD="$PARTCLONE_SAVE_OPT_DD -N"
+  PARTCLONE_RESTORE_OPT_DD="$PARTCLONE_RESTORE_OPT_DD -N"
+  PARTCLONE_D2D_OPT="$PARTCLONE_D2D_OPT -N"
+  PARTCLONE_D2D_OPT_DD="$PARTCLONE_D2D_OPT_DD -N"
+fi
+if [ "$rescue_mode" = "on" ]; then
+  PARTCLONE_SAVE_OPT="$PARTCLONE_SAVE_OPT --rescue --force"
+  PARTCLONE_RESTORE_OPT="$PARTCLONE_RESTORE_OPT --rescue --force"
+  PARTCLONE_D2D_OPT="$PARTCLONE_D2D_OPT --rescue --force"
+fi
+
+if [ "$verbose" = "on" ]; then
+  echo "PARTIMAGE_RESTORE_OPT: $PARTIMAGE_RESTORE_OPT" | tee --append ${OCS_LOGFILE}
+  echo "PARTIMAGE_SAVE_OPT: $PARTIMAGE_SAVE_OPT" | tee --append ${OCS_LOGFILE}
+  echo "PARTCLONE_SAVE_OPT: $PARTCLONE_SAVE_OPT" | tee --append ${OCS_LOGFILE}
+  echo "PARTCLONE_RESTORE_OPT: $PARTCLONE_RESTORE_OPT" | tee --append ${OCS_LOGFILE}
+  echo "PARTCLONE_D2D_OPT: $PARTCLONE_D2D_OPT" | tee --append ${OCS_LOGFILE}
+  echo "PARTCLONE_D2D_OPT_DD: $PARTCLONE_D2D_OPT_DD" | tee --append ${OCS_LOGFILE}
+  echo "SOURCE: $src_dev" | tee --append ${OCS_LOGFILE}
+  echo "TARGET: $tgt_dev" | tee --append ${OCS_LOGFILE}
+  echo "Starting PORT # for netcat/nuttcp: $NC_PORT" | tee --append ${OCS_LOGFILE}
+fi
+
+# Check if any source partition is busy or not.
+# $src_pt_info format:
+# "/dev/$part $filesystem $pt_size" 
+if [ "$mode" != "network" ]; then
+  while read ipart part_fs size; do
+    if [ -n "$(echo $ipart | grep -E "^[[:space:]]*#")" ]; then
+       # Skip the comment line
+       continue
+    fi
+    check_if_dev_busy $ipart
+  done < $src_pt_info
+fi
+ 
+# Run fsck on the source partition
+do_fsck_in_source_dev_if_assigned
+
+# Remove dirty ntfs volume flag
+do_rm_ntfs_vol_dirty_flag_in_source_dev_if_assigned
+
+# Enable hybrid read-only armour for source device(s)
+if [ "$mode" = "local" -o "$STATUS" = "clone_server" ]; then
+  enable_source_dev_armour $src_dev
+fi
+
+#
+echo "$msg_delimiter_star_line"
+# Start cloning
+case "$mode" in
+  local) local_dev_clone ;;
+  network) clone_over_net ;;
+esac
+
+# Restore source device write access
+if [ "$mode" = "local" -o "$STATUS" = "clone_server" ]; then
+  disable_source_dev_armour
+fi
+
+# create swap partition, resize partition, clean the temp partition table, and re-install grub
+# post_process_in_target_dev
+
+# Restore the udevd rules (if exists) which were disabled by ocs-lvm2-stop.
+restore_lvm2_udevd_rules
+
+if [ "$STATUS" = "clone_server" ]; then
+  echo "$msg_delimiter_star_line" | tee --append ${OCS_LOGFILE}
+  if [ "$reverse_connection" = "yes" ]; then
+    echo -n "$msg_connecting_to_get_notify_status" | tee --append ${OCS_LOGFILE}
+    retry_cnt=0
+    max_retries="$reverse_connection_timeout"
+    run_cmd=""
+    case "$ONTHEFLY_NET_PIPE" in
+      netcat) run_cmd="$NC_CMD $SOURCE_IP $JOB_NOTIFY_PORT" ;;
+      nuttcp) run_cmd="$NC_CMD -r -s $NUTTCP_CLI_EXTRA_OPT -P $JOB_NOTIFY_PORT -p $((JOB_NOTIFY_PORT + 1)) $SOURCE_IP" ;;
+    esac
+    while [ "$max_retries" -eq 0 ] || [ "$retry_cnt" -lt "$max_retries" ]; do
+      if [ "$ONTHEFLY_NET_PIPE" = "netcat" ]; then
+        eval "$run_cmd" 2>/dev/null | tee --append ${OCS_LOGFILE}
+      else
+        eval "$run_cmd" 2>>$ocs_nuttcp_log | tee --append ${OCS_LOGFILE}
+      fi
+      rc=${PIPESTATUS[0]}
+      if [ "$rc" -eq 0 ]; then
+        break
+      fi
+      echo -n "." | tee --append ${OCS_LOGFILE}
+      sleep "$reverse_connection_retry_interval"
+      retry_cnt=$((retry_cnt + reverse_connection_retry_interval))
+    done
+  else
+    show_target_machine_prompt
+    echo -n "Waiting for the target machine to connect... " | tee --append ${OCS_LOGFILE}
+    case "$ONTHEFLY_NET_PIPE" in
+      netcat) $NC_CMD -l $NC_LOCAL_PORT_OPT $JOB_NOTIFY_PORT | tee --append ${OCS_LOGFILE};;
+      nuttcp) $NC_CMD -1 -s --nofork -P $JOB_NOTIFY_PORT -p $((JOB_NOTIFY_PORT + 1)) | tee --append ${OCS_LOGFILE};;
+    esac
+  fi
+elif [ "$STATUS" = "clone_client" ]; then
+  echo "$msg_delimiter_star_line" | tee --append ${OCS_LOGFILE}
+  if [ "$reverse_connection" = "yes" ]; then
+    echo -n "$msg_waiting_for_source_query_notify" | tee --append ${OCS_LOGFILE}
+    case "$ONTHEFLY_NET_PIPE" in
+      netcat) echo 'done!' | $NC_CMD -l $NC_LOCAL_PORT_OPT $JOB_NOTIFY_PORT | tee --append ${OCS_LOGFILE};;
+      nuttcp) echo 'done!' | $NC_CMD -1 -s --nofork $NUTTCP_SRV_EXTRA_OPT -P $JOB_NOTIFY_PORT -p $((JOB_NOTIFY_PORT + 1)) | tee --append ${OCS_LOGFILE};;
+    esac
+  else
+    echo -n "Notifying the source machine that my job is done... " | tee --append ${OCS_LOGFILE}
+    case "$ONTHEFLY_NET_PIPE" in
+      netcat) echo 'done!' | $NC_CMD $NC_QUIT_OPT $SOURCE_IP $JOB_NOTIFY_PORT;;
+      nuttcp) echo 'done!' | $NC_CMD -t -s -P $JOB_NOTIFY_PORT -p $((JOB_NOTIFY_PORT + 1)) $SOURCE_IP >>$ocs_nuttcp_log;;
+    esac
+    echo 'done!' | tee --append ${OCS_LOGFILE}
+  fi
+fi
+
+echo "Now syncing - flush filesystem buffers..." | tee --append ${OCS_LOGFILE}
+sync;sync;sync
+
+# Play sound
+if [ "$ocs_play_sound" = "yes" ]; then
+  # TODO: use different sounds for return status from main job.
+  echo -n "Play sound $ocs_job_done_ok_sound..."
+  music123 -q $ocs_job_done_ok_sound
+  echo " done!"
+fi
+
+if [ "$ocs_onthefly_mode" != "interactive" ] || ! pgrep -f ocs-live-run-menu >/dev/null; then
+  # Only when not in interactive mode we will run run_post_cmd_when_clone_end here.
+  # Or, if we are in interactive mode but not running under ocs-live-run-menu, we also run it.
+  run_post_cmd_when_clone_end "$postaction" | tee --append ${OCS_LOGFILE}
+fi
+
+# Clean tmp dir
+clean_tmp_dirs
+
+save_ocs_related_vars
+if [ "$do_ntfs_512to4k_fix_flag" = "yes" -o "$do_ntfs_4kto512_fix_flag" = "yes" ]; then
+  show_bcdboot_cmd_after_4k_512B_ntfsfix
+  echo $msg_delimiter_star_line | tee --append ${OCS_LOGFILE}
+fi
+
+echo "Ending $0 at $(LC_ALL=C date +%F' '%T' '%Z)..." | tee --append ${OCS_LOGFILE}
+exit 0

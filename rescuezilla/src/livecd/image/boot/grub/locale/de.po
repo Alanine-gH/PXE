@@ -1,0 +1,39 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the PACKAGE package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE VERSION\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2020-05-27 14:12+0930\n"
+"PO-Revision-Date: 2021-06-03 14:45+0000\n"
+"Last-Translator: Shasheen Ediriweera <shasheene@gmail.com>\n"
+"Language-Team: German <https://hosted.weblate.org/projects/rescuezilla/"
+"grub-boot/de/>\n"
+"Language: de\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=n != 1;\n"
+"X-Generator: Weblate 4.7-dev\n"
+
+msgid "Start Rescuezilla"
+msgstr "Rescuezilla starten"
+
+msgid "Graphical fallback mode"
+msgstr "Grafischer Rückfallmodus"
+
+msgid "Load USB into RAM"
+msgstr "Rescuezilla in RAM laden"
+
+msgid "Check USB for defects"
+msgstr "Rescuezilla Medium überprüfen"
+
+msgid "Enter BIOS Setup"
+msgstr "BIOS Setup aufrufen"
+
+msgid "Memory test"
+msgstr "Arbeitsspeicher (RAM) prüfen"
+

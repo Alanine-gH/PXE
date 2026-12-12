@@ -1,0 +1,1958 @@
+<?php
+/**
+ * Image verification service for images.
+ *
+ * PHP version 7.4+
+ *
+ * @category ImageVerify
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+namespace FOG\Service;
+
+use FOG\Audit\Audit;
+use FOG\Items\Image;
+use FOG\Managers\ImageManifestFileManager;
+use FOG\Managers\ImageVerificationManager;
+use FOG\Router\Route;
+use FOG\Util\ImageChunker;
+use FOG\Util\ImageIntegrity;
+use FOG\Util\SyncPathRules;
+use FOG\Util\Timer;
+
+/**
+ * Image verification service for images (#2429).
+ *
+ * Every node this machine is runs a pass, master or not. For each enabled
+ * image associated with the node's storage group, the pass hashes every file
+ * in the image folder (FileHashCache reads a file again only when its size,
+ * mtime or ctime changed) and compares the result with the manifest of the image's
+ * current generation.
+ *
+ * The manifest is recorded by the master of the image's primary storage
+ * group. That is the node a capture lands on. It records the manifest on its
+ * first pass after a capture. An image captured before this existed has
+ * generation 0, and for it only an administrator's Verify request records the
+ * first manifest. Every other node, and a master with no manifest yet, only
+ * compares or reports "no manifest yet".
+ *
+ * The same pass also hashes the node's snapin files and Storage Sync files,
+ * so the replicator can compare them in full. Those get hash rows only.
+ *
+ * ivRequested is 1 for an administrator's request (every file is hashed
+ * again, the row shows Pending) and 2 for "due" (the replicator recopied a
+ * file there; only the files that changed are hashed, and the row keeps its
+ * state). The 60 second look serves a 1 always, and a 2 for one full pass
+ * interval after it was set; after that the full pass serves the image.
+ * A 3 is "scheduled": IMAGEVERIFYSCHEDULE came due, every file is hashed
+ * again as for a 1, and the row keeps its state (no Pending). The look serves
+ * a 1 before a 3, and a 3 for seven days after it was set.
+ *
+ * The result of one image on one node is one imageVerifications row. A row
+ * that is verified or failed for an older generation than the image's is
+ * "stale"; that is derived when the row is shown, and is not stored.
+ *
+ * The messages are literal _() calls, for the reason given in ImageSize.
+ *
+ * @category ImageVerify
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+class ImageVerify extends FOGService
+{
+    /**
+     * Seconds between two looks for a verify request: an administrator's,
+     * or a due mark from the replicator. The full pass runs on
+     * IMAGEVERIFYSLEEPTIME, an hour by default, and neither must wait for it.
+     *
+     * @var int
+     */
+    const REQUEST_TICK = 60;
+    /**
+     * When the next look for a request is due (unix time), 0 for now.
+     *
+     * @var int
+     */
+    private $_nextRequestTick = 0;
+    /**
+     * Longest look-back for the schedule, in seconds: the 7 days a scheduled
+     * flag stays work (ImageVerificationManager::SCHEDULED_DAYS). A look that
+     * was blocked longer than the pass of one image (a long pass) must still
+     * mark the minute it missed, because markScheduled() is idempotent and a
+     * late mark is harmless. A minute older than the flag could live is not.
+     *
+     * @var int
+     */
+    const SCHEDULE_CATCH_UP = ImageVerificationManager::SCHEDULED_DAYS * 86400;
+    /**
+     * Seconds to wait for a free verification slot before trying again.
+     *
+     * @var int
+     */
+    const SLOT_WAIT = 15;
+    /**
+     * The most times one look serves an image: once, and once more for a
+     * REQUESTED flag that is still set (serveNodeRequests()).
+     *
+     * @var int
+     */
+    const MAX_SERVES_PER_LOOK = 2;
+    /**
+     * Seconds to wait, as sleep() by default; a test replaces it.
+     *
+     * @var callable|null
+     */
+    public static $slotSleeper = null;
+    /**
+     * When the schedule was last looked at (unix time); null before the first
+     * look. It is the start of the next window.
+     *
+     * @var int|null
+     */
+    private $_lastScheduleLook = null;
+    /**
+     * The schedule value that was last logged as invalid, so a bad value is
+     * logged once and not every minute.
+     *
+     * @var string|null
+     */
+    private $_badScheduleLogged = null;
+    /**
+     * The chunk-index.php child (#2487), or null when there is none:
+     * ['proc' => the proc_open() handle, 'stderr' => its stderr pipe (not
+     * blocking), 'log' => its log lines (see _chunkIndexLog()), 'node' and
+     * 'image' => the ids (image 0 for a sweep), 'buffer' => the start of a
+     * stderr line not ended yet].
+     *
+     * One child per service, started and not waited for. Not in $procRef:
+     * releaseDbWhileIdle() keeps the database connection open while $procRef
+     * holds anything, and this child needs no database. Only
+     * reapChunkIndex() sets it back to null.
+     *
+     * @var array|null
+     */
+    protected $chunkIndexProc = null;
+    /**
+     * The images whose last chunk-index child failed: node id => image id
+     * => true. The choice skips them, so one image that always fails cannot
+     * keep the images after it from their index. A pass that finds nothing
+     * else to index on the node forgets them, so the next pass tries them
+     * again. In memory only: a restart tries them again too.
+     *
+     * @var array
+     */
+    protected $chunkIndexFailed = [];
+    /**
+     * The nodes of this pass with every index current, which are due a
+     * sweep: node id => ['ftppath' => string, 'label' => the node label,
+     * escaped]. The sweep starts at the end
+     * of the pass, so the sweep of one node never keeps the next node of the
+     * same machine from its index child.
+     *
+     * @var array
+     */
+    private $_chunkSweepDue = [];
+    /**
+     * The node id of the last sweep, so the nodes of one machine take turns.
+     *
+     * @var int
+     */
+    private $_chunkSweepLast = 0;
+    /**
+     * True once "needs 64-bit PHP" is logged.
+     *
+     * @var bool
+     */
+    private $_chunk32Logged = false;
+    /**
+     * Where to get the services sleeptime
+     *
+     * @var string
+     */
+    public static $sleeptime = 'IMAGEVERIFYSLEEPTIME';
+    /**
+     * Fallback sleep when the globalSetting above is unset.
+     *
+     * @var int
+     */
+    public static $sleepdefault = 3600;
+    /**
+     * Initializes the service.
+     *
+     * @return void
+     */
+    public function __construct()
+    {
+        parent::__construct();
+        // The schedule window starts at service start, not at the first
+        // look: the first full pass runs before it, and a schedule minute
+        // that falls inside that pass must still fire (#2429).
+        $this->_lastScheduleLook = time();
+        list(
+            $dev,
+            $log,
+            $zzz
+        ) = self::getSetting(
+            [
+                'IMAGEVERIFYDEVICEOUTPUT',
+                'IMAGEVERIFYLOGFILENAME',
+                static::$sleeptime
+            ]
+        );
+        static::$log = sprintf(
+            '%s%s',
+            (
+                self::$logpath ?
+                self::$logpath :
+                FOG_LOG_DIR . DS
+            ),
+            (
+                $log ?
+                $log :
+                'fogimageverify.log'
+            )
+        );
+        static::$dev = (
+            $dev ?
+            $dev :
+            '/dev/tty7'
+        );
+        static::$zzz = (
+            $zzz ?
+            $zzz :
+            3600
+        );
+    }
+    /**
+     * The regular files of an image folder, by path relative to the folder.
+     *
+     * A symlink is not followed and is not listed, and a file that resolves
+     * outside the folder is skipped. So a link in an image folder cannot make
+     * the pass read, or hash, a file elsewhere.
+     *
+     * @param string $folder The image folder.
+     *
+     * @return array|null relative path => absolute real path; null when the
+     *                    folder cannot be read
+     */
+    public static function walk($folder)
+    {
+        $root = realpath((string)$folder);
+        if (false === $root || !is_dir($root)) {
+            return null;
+        }
+        $files = [];
+        try {
+            $it = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator(
+                    $root,
+                    \FilesystemIterator::SKIP_DOTS
+                )
+            );
+            foreach ($it as $item) {
+                if ($item->isLink() || !$item->isFile()) {
+                    continue;
+                }
+                $real = $item->getRealPath();
+                if (false === $real
+                    || 0 !== strpos($real, $root . DIRECTORY_SEPARATOR)
+                ) {
+                    continue;
+                }
+                $files[substr($real, strlen($root) + 1)] = $real;
+            }
+        } catch (\UnexpectedValueException $e) {
+            return null;
+        }
+        ksort($files, SORT_STRING);
+        return $files;
+    }
+    /**
+     * What differs between a manifest and the files of a node.
+     *
+     * @param array $manifest relative path => ['size', 'sha256']
+     * @param array $actual   relative path => ['size', 'sha256']
+     *
+     * @return array each ['path' => string, 'problem' => string] with problem
+     *               missing, size, checksum or extra, in path order
+     */
+    public static function compare(array $manifest, array $actual)
+    {
+        $failures = [];
+        foreach ($manifest as $path => $want) {
+            $path = (string)$path;
+            if (!isset($actual[$path])) {
+                $failures[] = ['path' => $path, 'problem' => 'missing'];
+                continue;
+            }
+            if ((int)$actual[$path]['size'] !== (int)$want['size']) {
+                $failures[] = ['path' => $path, 'problem' => 'size'];
+                continue;
+            }
+            if ($actual[$path]['sha256'] !== $want['sha256']) {
+                $failures[] = ['path' => $path, 'problem' => 'checksum'];
+            }
+        }
+        foreach ($actual as $path => $have) {
+            if (!isset($manifest[$path])) {
+                $failures[] = ['path' => (string)$path, 'problem' => 'extra'];
+            }
+        }
+        usort(
+            $failures,
+            function ($a, $b) {
+                return strcmp($a['path'], $b['path']);
+            }
+        );
+        return $failures;
+    }
+    /**
+     * Verifies one image folder on one node.
+     *
+     * @param int                      $nodeID    The node's id.
+     * @param int                      $imageID   The image's id.
+     * @param int                      $generation The image's generation now.
+     * @param string                   $folder    The image folder, as the
+     *                                            replicator names it: the
+     *                                            node's ftppath text joined
+     *                                            with the image path. Each
+     *                                            hash row is keyed by it.
+     * @param string                   $root      The node's ftppath. The
+     *                                            folder must resolve below it.
+     * @param bool                     $force     True to hash every file again.
+     *                                            An administrator's request
+     *                                            and the schedule both do.
+     * @param bool                     $canBuild  True on the master of the
+     *                                            image's primary group.
+     * @param object                   $manifests The manifest store: an
+     *                                            ImageManifestFileManager.
+     * @param callable|null            $isCurrent Answers whether the image is
+     *                                            still at $generation. The
+     *                                            manifest is not written when
+     *                                            it answers false.
+     * @param bool                     $baseline  True only for an
+     *                                            administrator's REQUESTED pass.
+     *                                            Only then is the first
+     *                                            manifest of a generation 0
+     *                                            image built. A scheduled pass
+     *                                            must not baseline a copy that
+     *                                            may already be corrupt.
+     *
+     * @return array state, failures (the compare() list), message; readAt
+     *               (the oldest file read time, Verified only); built => true
+     *               when this pass wrote the manifest (Verified or Failed
+     *               only); and superseded => true when the image changed
+     *               generation
+     */
+    public static function verifyFolder(
+        $nodeID,
+        $imageID,
+        $generation,
+        $folder,
+        $root,
+        $force,
+        $canBuild,
+        $manifests,
+        $isCurrent = null,
+        $baseline = false
+    ) {
+        $realRoot = realpath((string)$root);
+        $realFolder = realpath((string)$folder);
+        if (false === $realRoot || false === $realFolder) {
+            return [
+                'state' => ImageIntegrity::UNAVAILABLE,
+                'failures' => [],
+                'message' => _('The image folder cannot be read on this node.')
+            ];
+        }
+        // A symlinked image folder can lead out of the storage path. The
+        // pass would hash, and a recorded manifest would describe, what is
+        // not this node's image.
+        if (0 !== strpos($realFolder, rtrim($realRoot, '/') . '/')) {
+            return [
+                'state' => ImageIntegrity::UNAVAILABLE,
+                'failures' => [],
+                'message' => _('The image folder resolves outside the storage path.')
+            ];
+        }
+        $paths = self::walk($realFolder);
+        if (null === $paths) {
+            return [
+                'state' => ImageIntegrity::UNAVAILABLE,
+                'failures' => [],
+                'message' => _('The image folder cannot be read on this node.')
+            ];
+        }
+        $actual = [];
+        $unhashed = 0;
+        // The datetime each file was last read. The oldest is when the copy
+        // was last read in full, which the validity period counts from.
+        $hashedAts = [];
+        // Read once for the folder: the rate of this verification.
+        $readLimit = self::_readLimit();
+        foreach ($paths as $rel => $abs) {
+            // The row is keyed by the text the replicator builds for the
+            // same file, not by the real path (#2429 R3).
+            $hash = FileHashCache::hashFor(
+                $nodeID,
+                $abs,
+                $force,
+                FileHashCache::remoteKey($folder, '', $rel),
+                $readLimit
+            );
+            if (null === $hash) {
+                $unhashed++;
+                continue;
+            }
+            $actual[$rel] = [
+                'size' => $hash['size'],
+                'sha256' => $hash['sha256']
+            ];
+            if (!empty($hash['hashedAt'])) {
+                $hashedAts[] = (string)$hash['hashedAt'];
+            }
+        }
+        // A file with no read time makes the whole copy's read time unknown.
+        // The datetimes are Y-m-d H:i:s, so min() orders them.
+        $readAt = count($hashedAts) > 0 && count($hashedAts) === count($actual)
+            ? min($hashedAts)
+            : null;
+        // A file that could not be hashed is neither present nor missing, so
+        // no result is better than a wrong one.
+        if ($unhashed > 0) {
+            return [
+                'state' => ImageIntegrity::UNAVAILABLE,
+                // How many files this pass did read: a scheduled pass that
+                // read some is done with them (serveImage() demotes it).
+                'read' => count($actual),
+                'failures' => [],
+                // hashFor() gives null for an unreadable file and for a young
+                // one, so the message names both and says how to retry.
+                'message' => sprintf(
+                    ngettext(
+                        '%1$d file could not be hashed. It is unreadable, or it changed in the last %2$d seconds. If the image was just captured or replicated, wait %2$d seconds and verify again.',
+                        '%1$d files could not be hashed. They are unreadable, or they changed in the last %2$d seconds. If the image was just captured or replicated, wait %2$d seconds and verify again.',
+                        $unhashed
+                    ),
+                    $unhashed,
+                    FileHashCache::YOUNG_SECONDS
+                )
+            ];
+        }
+        $has = $manifests->hasGeneration($imageID, $generation);
+        // True when this pass wrote the manifest: serveImage() audits it
+        // (image.baseline.created, #2429).
+        $built = false;
+        // Generation 0 was captured before this existed: the first manifest
+        // is recorded only when $baseline allows it (see the docblock).
+        if (!$has && $canBuild && count($actual) > 0
+            && ($generation > 0 || $baseline)
+        ) {
+            // The pass can be long. A recapture during it makes these hashes
+            // the old generation's, so nothing is written for the image.
+            if (null !== $isCurrent && !$isCurrent()) {
+                return [
+                    'state' => ImageIntegrity::NOT_VERIFIED,
+                    'failures' => [],
+                    'message' => '',
+                    'superseded' => true
+                ];
+            }
+            $manifests->replace($imageID, $generation, $actual);
+            $has = true;
+            $built = true;
+        }
+        if (!$has) {
+            return [
+                'state' => ImageIntegrity::NOT_VERIFIED,
+                'failures' => [],
+                'message' => count($actual) > 0
+                    ? _('There is no manifest yet.')
+                    : _('The image folder holds no files.')
+            ];
+        }
+        $failures = self::compare(
+            $manifests->forGeneration($imageID, $generation),
+            $actual
+        );
+        if (count($failures) < 1) {
+            return [
+                'state' => ImageIntegrity::VERIFIED,
+                'failures' => [],
+                'message' => '',
+                'readAt' => $readAt,
+                'built' => $built
+            ];
+        }
+        return [
+            'state' => ImageIntegrity::FAILED,
+            'built' => $built,
+            'failures' => $failures,
+            'message' => sprintf(
+                ngettext(
+                    '%d problem found.',
+                    '%d problems found.',
+                    count($failures)
+                ),
+                count($failures)
+            )
+        ];
+    }
+    /**
+     * The enabled storage nodes this machine is, masters or not. Protected so
+     * a test of the look can stand in for the DNS and the node table, as it
+     * can for _verifyImage().
+     *
+     * @return array the node objects
+     */
+    protected function _myNodes()
+    {
+        self::getIPAddress();
+        $nodes = [];
+        foreach ((array)Route::getIds('storagenode', ['isEnabled' => 1]) as $id) {
+            $nodeIP = Route::getIds('storagenode', ['id' => $id], 'ip');
+            $ip = self::resolveHostname((string)array_shift($nodeIP));
+            if (!in_array($ip, self::$ips)) {
+                continue;
+            }
+            $StorageNode = Route::getItem('storagenode', $id);
+            if (!$StorageNode) {
+                continue;
+            }
+            $nodes[] = $StorageNode;
+        }
+        return $nodes;
+    }
+    /**
+     * The folder of an image on a node, as the replicator names it.
+     *
+     * The image path is one relative name, as the capture and the replicator
+     * treat it. A path that climbs out of the node's folder is refused. The
+     * text is the node's ftppath joined with the image path
+     * (FOGService::replicateItems()): every hash row is keyed by it.
+     *
+     * @param string $ftppath   The node's ftppath.
+     * @param string $imagePath The image's path.
+     *
+     * @return string|null The folder text; null for a path that is empty or
+     *                     holds a ".." part
+     */
+    public static function imageFolder($ftppath, $imagePath)
+    {
+        $imagePath = trim((string)$imagePath, '/');
+        if ('' === $imagePath
+            || in_array('..', explode('/', $imagePath), true)
+        ) {
+            return null;
+        }
+        return FileHashCache::remoteKey($ftppath, $imagePath);
+    }
+    /**
+     * Hashes one snapin file of a node and stores its row (#2429).
+     *
+     * The replicator on the master looks the row up by the same key
+     * (FileHashCache::remoteKey()), so a snapin over 10 MiB is compared in
+     * full. No manifest and no verification row: the hash row is all.
+     *
+     * Same safety as the replicator's rules for a snapin: the snapin path and
+     * the file name pass SyncPathRules, the file is no symlink, and its real
+     * path is the snapin path's real path joined with the name. A file
+     * younger than FileHashCache::YOUNG_SECONDS is left for the next pass.
+     *
+     * @param int    $nodeID     The node's id.
+     * @param string $snapinpath The node's snapinpath.
+     * @param string $file       The snapin's file name.
+     *
+     * @return int 1 when a row is stored or current, else 0
+     */
+    public static function hashSnapin($nodeID, $snapinpath, $file)
+    {
+        $file = (string)$file;
+        $realBase = realpath((string)$snapinpath);
+        if (false === $realBase
+            || null !== SyncPathRules::snapinBaseRefusal($realBase)
+            || null !== SyncPathRules::snapinFileRefusal($file)
+        ) {
+            return 0;
+        }
+        $full = rtrim($realBase, '/') . '/' . $file;
+        if (is_link($full) || !is_file($full) || realpath($full) !== $full) {
+            return 0;
+        }
+        $hash = FileHashCache::hashFor(
+            $nodeID,
+            $full,
+            false,
+            FileHashCache::remoteKey($realBase, $file),
+            self::_readLimit()
+        );
+        return null === $hash ? 0 : 1;
+    }
+    /**
+     * Hashes every file of one Storage Sync item on a node and stores the
+     * rows (#2429).
+     *
+     * The listing is the replicator's own (FOGService::syncLocalFiles()), so
+     * the two agree on what a sync item holds: no symlink, and nothing the
+     * item excludes. The key of each row is built from the real path of the
+     * node's ftppath, which is the text the master gets from the target's FTP
+     * server (realDir()). That holds while the FTP server is not chrooted. A
+     * chrooted server shows the master another base, and the rows are not
+     * found: the compare stays "not yet confirmed", as it was.
+     *
+     * @param int    $nodeID  The node's id.
+     * @param string $ftppath The node's ftppath.
+     * @param string $path    The sync item's path, relative to the ftppath.
+     *
+     * @return int How many files have a row now
+     */
+    public static function hashSyncItem($nodeID, $ftppath, $path)
+    {
+        $realBase = realpath((string)$ftppath);
+        if (false === $realBase) {
+            return 0;
+        }
+        try {
+            $item = SyncPathRules::normalize((string)$path);
+        } catch (\InvalidArgumentException $e) {
+            return 0;
+        }
+        if ($item !== (string)$path
+            || null !== SyncPathRules::fullPathRefusal($realBase, $item)
+        ) {
+            return 0;
+        }
+        $root = rtrim($realBase, '/') . '/' . $item;
+        if (is_link($root) || !is_dir($root) || realpath($root) !== $root) {
+            return 0;
+        }
+        $count = 0;
+        foreach (self::syncLocalFiles($root) as $abs) {
+            $real = realpath($abs);
+            if (false === $real || 0 !== strpos($real, $root . '/')) {
+                continue;
+            }
+            $hash = FileHashCache::hashFor(
+                $nodeID,
+                $real,
+                false,
+                FileHashCache::remoteKey(
+                    $realBase,
+                    $item,
+                    substr($real, strlen($root) + 1)
+                ),
+                self::_readLimit()
+            );
+            if (null !== $hash) {
+                $count++;
+            }
+        }
+        return $count;
+    }
+    /**
+     * The read rate of one verification, from IMAGEVERIFYREADLIMIT.
+     *
+     * Only this service's hashing is limited. The replicator's whole-file
+     * compare reads through FileHashCache::hashFor() with no limit.
+     *
+     * @return int MiB per second; 0 for no limit.
+     */
+    private static function _readLimit()
+    {
+        return max(0, (int)self::getSetting('IMAGEVERIFYREADLIMIT'));
+    }
+    /**
+     * The repair window (#2429): one full pass interval, in seconds.
+     *
+     * @return int
+     */
+    private static function _repairWindowSeconds()
+    {
+        return (int)self::getSetting(static::$sleeptime)
+            ?: static::$sleepdefault;
+    }
+    /**
+     * The generation of an image now, read from the database.
+     *
+     * @param int $imageID The image.
+     *
+     * @return int
+     */
+    public static function currentGeneration($imageID)
+    {
+        $gen = Route::getIds('image', ['id' => (int)$imageID], 'generation');
+        return (int)array_shift($gen);
+    }
+    /**
+     * Looks, while the service waits for its next full pass, for a verify an
+     * administrator requested or a due mark, and serves only those images.
+     *
+     * run() calls waitUntilDue() every few seconds between passes. The
+     * full pass is IMAGEVERIFYSLEEPTIME apart, an hour by default, and a
+     * request would otherwise wait that long. In the usual case a look is one
+     * anyRequested() query. Only an open request makes it read the nodes. No
+     * new setting: REQUEST_TICK is fixed.
+     *
+     * @param \DateTime $nextrun When the next full pass is due.
+     *
+     * @return void
+     */
+    protected function waitUntilDue($nextrun)
+    {
+        // The look only reaps the chunk-index child: it never starts one
+        // and never waits for one (#2487).
+        $this->reapChunkIndex();
+        parent::waitUntilDue($nextrun);
+        if (time() < $this->_nextRequestTick) {
+            return;
+        }
+        $this->_nextRequestTick = time() + self::REQUEST_TICK;
+        // The wait released the database connection; the look needs it.
+        $this->waitDbReady();
+        try {
+            // First the schedule, so a minute that came due is served by this
+            // same look.
+            $this->_markSchedule();
+            $this->_serveRequests();
+        } catch (\Exception $e) {
+            self::outall(sprintf(' * %s', $e->getMessage()));
+        }
+        $this->releaseDbWhileIdle();
+    }
+    /**
+     * The window of one schedule look: (since, until].
+     *
+     * The first look covers the last 60 seconds. After that the window starts
+     * where the last one ended, so every matching minute is seen exactly once.
+     * A window longer than SCHEDULE_CATCH_UP (7 days) is cut short. Within it
+     * the window is as long as the look was late, and the schedule fires at
+     * most once for the look, however many minutes it holds.
+     *
+     * @param int|null $last The end of the last window; null for the first.
+     * @param int      $now  The end of this window.
+     *
+     * @return int[] [since, until]
+     */
+    public static function scheduleWindow($last, $now)
+    {
+        if (null === $last) {
+            return [$now - self::REQUEST_TICK, $now];
+        }
+        return [max((int)$last, $now - self::SCHEDULE_CATCH_UP), $now];
+    }
+    /**
+     * Did a minute of the schedule fall in the window?
+     *
+     * @param string $cron  IMAGEVERIFYSCHEDULE, already through
+     *                      ImageIntegrity::normalizeSchedule(); not empty.
+     * @param int    $since The window start (exclusive).
+     * @param int    $until The window end (inclusive).
+     *
+     * @return bool
+     */
+    public static function scheduleFired($cron, $since, $until)
+    {
+        $f = explode(' ', trim((string)$cron));
+        return (new Timer($f[0], $f[1], $f[2], $f[3], $f[4]))
+            ->shouldRunNow($since, $until);
+    }
+    /**
+     * Marks this machine's nodes for a full re-read when the schedule is due.
+     *
+     * IMAGEVERIFYSCHEDULE is a cron value. Each node's own service looks in its
+     * 60 second tick, and sets the durable SCHEDULED flag on its own nodes'
+     * images (markScheduled()). The flag survives a restart and the next look
+     * serves it. An empty value is off. An invalid value is also off, and is
+     * logged once for each distinct value: the settings page refuses one, so
+     * it comes from the REST API or a hand edit.
+     *
+     * @return void
+     */
+    private function _markSchedule()
+    {
+        $now = time();
+        list($since, $until) = self::scheduleWindow(
+            $this->_lastScheduleLook,
+            $now
+        );
+        // Set before anything can return: a value turned on later must not
+        // fire for minutes that passed while it was off.
+        $this->_lastScheduleLook = $now;
+        if ((int)self::getSetting('IMAGEVERIFYGLOBALENABLED') < 1) {
+            return;
+        }
+        $value = (string)self::getSetting('IMAGEVERIFYSCHEDULE');
+        try {
+            $cron = ImageIntegrity::normalizeSchedule($value);
+        } catch (\Exception $e) {
+            if ($this->_badScheduleLogged !== $value) {
+                $this->_badScheduleLogged = $value;
+                self::outall(
+                    sprintf(
+                        ' * %s: %s',
+                        _('The image verification schedule is not valid and is off'),
+                        $e->getMessage()
+                    )
+                );
+            }
+            return;
+        }
+        if ('' === $cron || !self::scheduleFired($cron, $since, $until)) {
+            return;
+        }
+        $ids = [];
+        foreach ($this->_myNodes() as $StorageNode) {
+            $ids[] = (int)$StorageNode->id;
+        }
+        if (count($ids) < 1) {
+            return;
+        }
+        (new ImageVerificationManager())->markScheduled($ids);
+        self::outall(
+            sprintf(' * %s', _('The image verification schedule is due'))
+        );
+    }
+    /**
+     * Verifies the images that have a request on a node this machine is.
+     *
+     * @return void
+     */
+    private function _serveRequests()
+    {
+        if ((int)self::getSetting('IMAGEVERIFYGLOBALENABLED') < 1) {
+            return;
+        }
+        $verifications = new ImageVerificationManager();
+        // A due flag is work for one full pass interval; after that the full
+        // pass serves the image, or nothing does and the flag is inert.
+        // run() falls back to $sleepdefault when the setting is 0 or unset;
+        // the window must use the same interval, or no due flag is work.
+        $dueSeconds = (int)self::getSetting(static::$sleeptime)
+            ?: static::$sleepdefault;
+        // The usual look finds nothing, so it must not resolve every node's
+        // address to learn that.
+        if (!$verifications->anyRequested($dueSeconds)) {
+            return;
+        }
+        foreach ($this->_myNodes() as $StorageNode) {
+            $this->serveNodeRequests($verifications, $StorageNode, $dueSeconds);
+        }
+    }
+    /**
+     * Serves the open requests of one node, one image at a time.
+     *
+     * The list is read again after every image. A scheduled re-read of a
+     * hundred images takes hours, and an administrator's Verify (flag 1) that
+     * arrives meanwhile is first in the next read, so it waits for one image
+     * and not for the whole list. An image is served once for each look: a
+     * flag that stays (a young file kept for a retry) does not make the look
+     * loop on it. Protected so a test of the look can drive it.
+     *
+     * @param object $verifications The ImageVerificationManager.
+     * @param object $StorageNode   The node this machine is.
+     * @param int    $dueSeconds    See ImageVerificationManager::anyRequested().
+     *
+     * @return void
+     */
+    protected function serveNodeRequests($verifications, $StorageNode, $dueSeconds)
+    {
+        /** @var array<int, int> $served image id => times this look served it */
+        $served = [];
+        /** @var array<int, bool> $disabled a disabled image: never served */
+        $disabled = [];
+        for (;;) {
+            // The manager's order is the order to serve: an administrator's
+            // request, then the scheduled ones, then the due ones.
+            $ids = array_values(
+                array_filter(
+                    $verifications->requestedImageIDs(
+                        (int)$StorageNode->id,
+                        $dueSeconds
+                    ),
+                    function ($id) use ($served, $disabled, $verifications, $StorageNode) {
+                        if (isset($disabled[(int)$id])) {
+                            return false;
+                        }
+                        if (!isset($served[(int)$id])) {
+                            return true;
+                        }
+                        // An image served in this look comes back once, when
+                        // its flag is REQUESTED: an administrator's Verify
+                        // pressed since, or a request the pass could not
+                        // serve (a capture running). A second serve is the
+                        // last; the rest waits for the next look, not a loop.
+                        return $served[(int)$id] < self::MAX_SERVES_PER_LOOK
+                            && ImageIntegrity::REQUESTED === (int)$verifications
+                                ->requestedFlag((int)$id, (int)$StorageNode->id);
+                    }
+                )
+            );
+            if (count($ids) < 1) {
+                return;
+            }
+            // A disabled image is not verified by the full pass either. The
+            // enabled ids come back in id order, so the first of $ids that
+            // is enabled is the next to serve.
+            $enabled = $this->enabledImageIDs($ids);
+            $next = null;
+            foreach ($ids as $id) {
+                if (in_array((int)$id, $enabled, true)) {
+                    $next = (int)$id;
+                    break;
+                }
+                $disabled[(int)$id] = true;
+            }
+            if (null === $next) {
+                return;
+            }
+            $served[$next] = ($served[$next] ?? 0) + 1;
+            $this->_verifyImage($StorageNode, $next, true);
+        }
+    }
+    /**
+     * Which of these images are enabled. Protected so a test of the look can
+     * stand in for the images table.
+     *
+     * @param int[] $ids The image ids.
+     *
+     * @return int[]
+     */
+    protected function enabledImageIDs(array $ids)
+    {
+        return array_map(
+            'intval',
+            (array)Route::getIds('image', ['id' => $ids, 'isEnabled' => 1])
+        );
+    }
+    /**
+     * One pass over every node this machine is.
+     *
+     * @return void
+     */
+    private function _commonOutput()
+    {
+        try {
+            // Re-read every pass: a daemon must notice the setting being
+            // turned off without needing a restart.
+            if ((int)self::getSetting('IMAGEVERIFYGLOBALENABLED') < 1) {
+                throw new \Exception(
+                    _(' * Image verification is globally disabled')
+                );
+            }
+            $nodes = $this->_myNodes();
+            if (count($nodes) < 1) {
+                throw new \Exception(_(' | This is not a storage node'));
+            }
+            $this->_chunkSweepDue = [];
+            foreach ($nodes as $StorageNode) {
+                $this->_verifyNode($StorageNode);
+            }
+            // After every node's index child had its chance (#2487).
+            $this->_chunkIndexSweep();
+            self::outall(
+                sprintf(
+                    ' * %s.',
+                    _('Completed')
+                )
+            );
+        } catch (\Exception $e) {
+            self::outall(
+                sprintf(
+                    ' * %s',
+                    $e->getMessage()
+                )
+            );
+        }
+    }
+    /**
+     * Verifies every image associated with one node's group.
+     *
+     * @param object $StorageNode The node this machine is.
+     *
+     * @return void
+     */
+    private function _verifyNode($StorageNode)
+    {
+        self::outall(
+            sprintf(
+                ' * %s.',
+                _('Starting Image Verification Service')
+            )
+        );
+        self::outall(
+            sprintf(
+                ' * %s: %d. %s: %s',
+                _('We are node ID'),
+                $StorageNode->id,
+                _('We are node name'),
+                $StorageNode->name
+            )
+        );
+        $assocIDs = (array)Route::getIds(
+            'imageassociation',
+            ['storagegroupID' => $StorageNode->storagegroupID],
+            'imageID'
+        );
+        $imageIDs = count($assocIDs) < 1 ? [] : (array)Route::getIds(
+            'image',
+            ['id' => $assocIDs, 'isEnabled' => 1]
+        );
+        if (count($imageIDs) < 1) {
+            self::outall(
+                sprintf(
+                    ' * %s.',
+                    _('No images associated with this group')
+                )
+            );
+        }
+        foreach ($imageIDs as $imageID) {
+            $this->_verifyImage($StorageNode, (int)$imageID);
+        }
+        // After the loop, and only from the full pass: never from
+        // serveImage(), _verifyImage() or the 60 second look (#2487).
+        $this->_chunkIndexNode($StorageNode, $imageIDs);
+        $this->_hashItemFiles($StorageNode);
+    }
+    /**
+     * Starts the next chunk-index child for one node, if one is due (#2487).
+     *
+     * Off unless IMAGECHUNKINDEX is 1. The child runs in the background, as
+     * the storage account, outside the IMAGEVERIFYMAXJOBS slots: a 27 GB
+     * image takes about 15 minutes, and the 60 second look must keep serving
+     * requests meanwhile. While a child runs, nothing starts. Otherwise the
+     * first qualifying image, by id, with a missing or stale index gets one
+     * child; when there is none, the node is due a sweep, which
+     * _chunkIndexSweep() starts at the end of the pass.
+     *
+     * @param object $StorageNode The node this machine is.
+     * @param array  $imageIDs    The enabled images of the node's group.
+     *
+     * @return void
+     */
+    private function _chunkIndexNode($StorageNode, array $imageIDs)
+    {
+        if ((int)self::getSetting('IMAGECHUNKINDEX') < 1) {
+            return;
+        }
+        if (!ImageChunker::isSupported()) {
+            if (!$this->_chunk32Logged) {
+                $this->_chunk32Logged = true;
+                self::outall(sprintf(' * %s', _('Chunk index needs 64-bit PHP')));
+            }
+            return;
+        }
+        // A child that ended during the pass frees its place first.
+        $this->reapChunkIndex();
+        if (null !== $this->chunkIndexProc) {
+            return;
+        }
+        $nodeID = (int)$StorageNode->id;
+        $ftppath = (string)$StorageNode->ftppath;
+        // A name can hold a control character, which would forge a log line.
+        $nodeLabel = addcslashes(
+            self::_nodeLabel((string)$StorageNode->name, $nodeID),
+            "\0..\37\177"
+        );
+        $target = self::chunkIndexTarget(
+            $ftppath,
+            $this->chunkIndexImages($nodeID, $imageIDs)
+        );
+        if (null === $target) {
+            // Nothing else to index: the failed images get another try on
+            // the next pass.
+            unset($this->chunkIndexFailed[$nodeID]);
+            $this->_chunkSweepDue[$nodeID] = [
+                'ftppath' => $ftppath,
+                'label' => $nodeLabel
+            ];
+            return;
+        }
+        $this->startChunkIndex(
+            $ftppath,
+            array_merge(['index', $target['path']], $target['files']),
+            self::_chunkIndexLog(
+                $nodeLabel,
+                addcslashes($target['path'], "\0..\37\177"),
+                $target['id']
+            ),
+            $nodeID,
+            $target['id']
+        );
+    }
+    /**
+     * Starts one sweep at the end of a full pass (#2487): for a node of this
+     * pass with every index current, and only when no child runs. The nodes
+     * of one machine take turns, by node id.
+     *
+     * @return void
+     */
+    private function _chunkIndexSweep()
+    {
+        $due = $this->_chunkSweepDue;
+        $this->_chunkSweepDue = [];
+        if (count($due) < 1
+            || (int)self::getSetting('IMAGECHUNKINDEX') < 1
+        ) {
+            return;
+        }
+        $this->reapChunkIndex();
+        if (null !== $this->chunkIndexProc) {
+            return;
+        }
+        ksort($due, SORT_NUMERIC);
+        $nodeID = (int)key($due);
+        foreach (array_keys($due) as $id) {
+            if ((int)$id > $this->_chunkSweepLast) {
+                $nodeID = (int)$id;
+                break;
+            }
+        }
+        $this->_chunkSweepLast = $nodeID;
+        $this->startChunkIndex(
+            $due[$nodeID]['ftppath'],
+            ['sweep'],
+            self::_chunkIndexLog($due[$nodeID]['label']),
+            $nodeID,
+            0
+        );
+    }
+    /**
+     * The log lines of one chunk-index child (#2487): each a whole message,
+     * never a message built from translated parts.
+     *
+     * @param string      $node  The node's label, escaped.
+     * @param string|null $path  The image path, escaped; null for a sweep.
+     * @param int         $id    The image id.
+     *
+     * @return array ['subject', 'started', 'done', 'failed']
+     */
+    private static function _chunkIndexLog($node, $path = null, $id = 0)
+    {
+        if (null === $path) {
+            return [
+                'subject' => sprintf(_('sweep on node %s'), $node),
+                'started' => sprintf(_('Chunk index started for the sweep on node %s'), $node),
+                'done' => sprintf(_('Chunk index done for the sweep on node %s'), $node),
+                'failed' => sprintf(_('Chunk index failed for the sweep on node %s'), $node)
+            ];
+        }
+        return [
+            'subject' => sprintf(
+                _('image %1$s (ID %2$d) on node %3$s'),
+                $path,
+                $id,
+                $node
+            ),
+            'started' => sprintf(
+                _('Chunk index started for image %1$s (ID %2$d) on node %3$s'),
+                $path,
+                $id,
+                $node
+            ),
+            'done' => sprintf(
+                _('Chunk index done for image %1$s (ID %2$d) on node %3$s'),
+                $path,
+                $id,
+                $node
+            ),
+            'failed' => sprintf(
+                _('Chunk index failed for image %1$s (ID %2$d) on node %3$s'),
+                $path,
+                $id,
+                $node
+            )
+        ];
+    }
+    /**
+     * The images of a node that qualify for a chunk index (#2487): Verified
+     * on this node at the image's current generation, no capture queued or
+     * running, and no failed child since the last pass with nothing else to
+     * index. Protected so a test can stand in for the database.
+     *
+     * @param int   $nodeID   The node.
+     * @param array $imageIDs The enabled images of the node's group.
+     *
+     * @return array image id => image path, by image id
+     */
+    protected function chunkIndexImages($nodeID, array $imageIDs)
+    {
+        $ids = array_map('intval', $imageIDs);
+        sort($ids, SORT_NUMERIC);
+        $verifications = new ImageVerificationManager();
+        $images = [];
+        foreach ($ids as $id) {
+            if (isset($this->chunkIndexFailed[(int)$nodeID][$id])) {
+                continue;
+            }
+            $row = $verifications->currentRow($id, $nodeID);
+            if (null === $row
+                || ImageIntegrity::VERIFIED !== $row['state']
+                || $row['generation'] !== self::currentGeneration($id)
+                || ImageIntegrity::isBeingCaptured($id)
+            ) {
+                continue;
+            }
+            $path = Route::getIds('image', ['id' => $id], 'path');
+            $images[$id] = (string)array_shift($path);
+        }
+        return $images;
+    }
+    /**
+     * The image the next chunk-index child indexes (#2487).
+     *
+     * The images go by id. For each, the files are listed with walk(), and
+     * only the header line of each index is read: no hash work. The first
+     * image with a file whose index is missing or stale (its file is
+     * missing, its format or params differ, its size or mtime differ from
+     * the file, or its sha256 is all zeros) is the one. An image whose
+     * folder does not resolve to exactly <ftppath>/<image path> (a link) is
+     * skipped, with a log line: chunk-index.php refuses it, so choosing it
+     * would block the rest. Writes nothing.
+     *
+     * @param string $ftppath The node's ftppath.
+     * @param array  $images  image id => image path: the qualifying images.
+     *
+     * @return array|null ['id' => int, 'path' => string, 'files' =>
+     *                    string[]], every file of the image; null when every
+     *                    index is current
+     */
+    public static function chunkIndexTarget($ftppath, array $images)
+    {
+        ksort($images, SORT_NUMERIC);
+        $realRoot = realpath((string)$ftppath);
+        if (false === $realRoot) {
+            return null;
+        }
+        $chunker = new ImageChunker(
+            (string)$ftppath,
+            function ($line) {
+                self::outall(sprintf(' | %s', $line));
+            }
+        );
+        foreach ($images as $id => $path) {
+            $path = trim((string)$path, '/');
+            $folder = self::imageFolder($ftppath, $path);
+            if (null === $folder) {
+                continue;
+            }
+            if (realpath($folder) !== $realRoot . '/' . $path) {
+                self::outall(
+                    sprintf(
+                        ' | %s: %s',
+                        _('Chunk index skipped an image folder that resolves elsewhere'),
+                        addcslashes($folder, "\0..\37\177")
+                    )
+                );
+                continue;
+            }
+            $files = array_map('strval', array_keys((array)self::walk($folder)));
+            foreach ($files as $file) {
+                if ($chunker->needsIndex($path, $file)) {
+                    return ['id' => (int)$id, 'path' => $path, 'files' => $files];
+                }
+            }
+        }
+        return null;
+    }
+    /**
+     * Starts chunk-index.php in the background, as the storage account
+     * (#2487). It is never waited for: reapChunkIndex() collects it.
+     *
+     * The launch copies every rule of the replication lftp (#2366): the
+     * account is STORAGE_FTP_USERNAME (_runAsAccount()), the command is
+     * setpriv with --init-groups (_setprivPath()), the argv is an array (no
+     * shell), and the environment is the clean one of _runAsEnv(). An
+     * account that does not resolve, a uid or gid of 0, or no setpriv
+     * refuses the start: there is no fallback to root (A19).
+     *
+     * @param string $ftppath The node's ftppath: the root of its index.
+     * @param array  $args    ['index', <image path>, <file>...] or ['sweep'].
+     * @param array  $log     The log lines, from _chunkIndexLog().
+     * @param int    $nodeID  The node id.
+     * @param int    $imageID The image id; 0 for a sweep.
+     *
+     * @return bool True when the child started
+     */
+    protected function startChunkIndex(
+        $ftppath,
+        array $args,
+        array $log,
+        $nodeID = 0,
+        $imageID = 0
+    ) {
+        // One child per service. A handle not reaped yet, running or ended,
+        // holds the place, so its stderr is always read before the next.
+        if (null !== $this->chunkIndexProc) {
+            return false;
+        }
+        $runAs = static::_runAsAccount();
+        $setpriv = static::_setprivPath();
+        if (!$runAs || 0 === $runAs['uid'] || 0 === $runAs['gid'] || !$setpriv) {
+            self::outall(sprintf(' * %s', _('Chunk index skipped: no storage account')));
+            return false;
+        }
+        $script = static::_chunkIndexScript();
+        $classFile = static::_chunkerClassFile();
+        if (null === $script || null === $classFile) {
+            self::outall(sprintf(' * %s', $log['failed']));
+            return false;
+        }
+        $cmd = array_merge(
+            [
+                $setpriv,
+                '--reuid=' . $runAs['uid'],
+                '--regid=' . $runAs['gid'],
+                '--init-groups',
+                '--',
+                PHP_BINARY,
+                $script,
+                $classFile,
+                (string)$ftppath
+            ],
+            array_map('strval', $args)
+        );
+        // Root's environment must not reach a process that runs as the
+        // account.
+        $proc = proc_open(
+            $cmd,
+            [
+                0 => ['file', '/dev/null', 'r'],
+                1 => ['file', '/dev/null', 'w'],
+                2 => ['pipe', 'w']
+            ],
+            $pipes,
+            null,
+            static::_runAsEnv($runAs)
+        );
+        if (!is_resource($proc)) {
+            self::outall(sprintf(' * %s', $log['failed']));
+            return false;
+        }
+        stream_set_blocking($pipes[2], false);
+        $this->chunkIndexProc = [
+            'proc' => $proc,
+            'stderr' => $pipes[2],
+            'log' => $log,
+            'node' => (int)$nodeID,
+            'image' => (int)$imageID,
+            'buffer' => ''
+        ];
+        self::outall(sprintf(' * %s', $log['started']));
+        return true;
+    }
+    /**
+     * Collects the chunk-index.php child when it has ended (#2487).
+     *
+     * The look calls this on every tick, and so does each full pass. It
+     * never waits. Each call reads what the child wrote to stderr, so a long
+     * child never blocks on a full pipe, and logs each whole line. When the
+     * child has ended, it logs the rest, closes the handle and clears it. A
+     * non-zero exit logs the "failed" line with the exit code, and the
+     * choice skips that image until the node has nothing else to index; it
+     * changes no verification result. A control character in a child line
+     * is escaped, so the child cannot forge a line of the root log.
+     *
+     * @return void
+     */
+    protected function reapChunkIndex()
+    {
+        if (null === $this->chunkIndexProc) {
+            return;
+        }
+        $child = $this->chunkIndexProc;
+        // The exit code is in the first status that shows the end only.
+        $status = proc_get_status($child['proc']);
+        $ended = !$status['running'];
+        $read = stream_get_contents($child['stderr']);
+        $buffer = $child['buffer'] . (false === $read ? '' : $read);
+        $lines = explode("\n", $buffer);
+        // The last part has no "\n" yet, unless the child has ended. A line
+        // that long is logged as it is.
+        $rest = (string)array_pop($lines);
+        if ($ended || strlen($rest) > 4096) {
+            $lines[] = $rest;
+            $rest = '';
+        }
+        foreach ($lines as $line) {
+            if ('' !== trim($line)) {
+                self::outall(
+                    sprintf(
+                        ' | %s: %s',
+                        $child['log']['subject'],
+                        addcslashes(rtrim($line), "\0..\37\177")
+                    )
+                );
+            }
+        }
+        if (!$ended) {
+            $this->chunkIndexProc['buffer'] = $rest;
+            return;
+        }
+        fclose($child['stderr']);
+        proc_close($child['proc']);
+        $this->chunkIndexProc = null;
+        if (0 !== (int)$status['exitcode']) {
+            if ($child['image'] > 0) {
+                $this->chunkIndexFailed[$child['node']][$child['image']] = true;
+            }
+            self::outall(
+                sprintf(
+                    ' * %s (%d)',
+                    $child['log']['failed'],
+                    (int)$status['exitcode']
+                )
+            );
+            return;
+        }
+        self::outall(sprintf(' * %s', $child['log']['done']));
+    }
+    /**
+     * The installed chunk-index.php: <service dir>/lib, beside service_lib.php.
+     * The daemon runs <service dir>/FOGImageVerify/FOGImageVerify, so the
+     * path comes from the daemon's own script, as the installer laid it out.
+     *
+     * @return string|null null when it is missing or a link
+     */
+    protected static function _chunkIndexScript()
+    {
+        $self = realpath((string)($_SERVER['SCRIPT_FILENAME'] ?? ''));
+        if (false === $self) {
+            return null;
+        }
+        $script = dirname($self, 2) . '/lib/chunk-index.php';
+        return !is_link($script) && is_file($script) ? $script : null;
+    }
+    /**
+     * The real path of ImageChunker.php, from this daemon's own autoloader.
+     * chunk-index.php requires it and nothing else.
+     *
+     * @return string|null
+     */
+    protected static function _chunkerClassFile()
+    {
+        $file = (new \ReflectionClass(ImageChunker::class))->getFileName();
+        $real = is_string($file) ? realpath($file) : false;
+        return false === $real ? null : $real;
+    }
+    /**
+     * Hashes the snapin files and the Storage Sync files of one node (#2429).
+     *
+     * The replicator on the master compares a snapin or a sync file above
+     * 10 MiB in full only when this node has a fresh row for it. The rows
+     * are stored here and nothing else: no manifest and no verification row.
+     * A file that did not change since the last pass is not read again.
+     *
+     * The snapins are the enabled ones the node's group is associated with.
+     * The sync items are every enabled one that replicates: the replicator
+     * copies each of them to every node (nodesInEveryGroup), associated or
+     * not.
+     *
+     * @param object $StorageNode The node this machine is.
+     *
+     * @return void
+     */
+    private function _hashItemFiles($StorageNode)
+    {
+        $nodeID = (int)$StorageNode->id;
+        $snapinIDs = (array)Route::getIds(
+            'snapingroupassociation',
+            ['storagegroupID' => $StorageNode->storagegroupID],
+            'snapinID'
+        );
+        $snapinIDs = count($snapinIDs) < 1 ? [] : (array)Route::getIds(
+            'snapin',
+            ['id' => $snapinIDs, 'isEnabled' => [1], 'toReplicate' => [1]]
+        );
+        $snapins = 0;
+        foreach ($snapinIDs as $snapinID) {
+            $file = (array)Route::getIds(
+                'snapin',
+                ['id' => (int)$snapinID],
+                'file'
+            );
+            $snapins += self::hashSnapin(
+                $nodeID,
+                (string)$StorageNode->snapinpath,
+                (string)array_shift($file)
+            );
+        }
+        $syncFiles = 0;
+        $syncIDs = (array)Route::getIds(
+            'syncpath',
+            ['isEnabled' => [1], 'toReplicate' => [1]]
+        );
+        foreach ($syncIDs as $syncID) {
+            $path = (array)Route::getIds(
+                'syncpath',
+                ['id' => (int)$syncID],
+                'path'
+            );
+            $syncFiles += self::hashSyncItem(
+                $nodeID,
+                (string)$StorageNode->ftppath,
+                (string)array_shift($path)
+            );
+        }
+        self::outall(
+            sprintf(
+                ' * %s: %d, %s: %d',
+                _('Snapin files with a hash'),
+                $snapins,
+                _('Sync files with a hash'),
+                $syncFiles
+            )
+        );
+    }
+    /**
+     * Verifies one image on one node and records the result. Protected so a
+     * test of the look can stand in for the image row and the node.
+     *
+     * @param object $StorageNode The node this machine is.
+     * @param int    $imageID     The image.
+     * @param bool   $tick        True from the 60 second look.
+     *
+     * @return void
+     */
+    protected function _verifyImage($StorageNode, $imageID, $tick = false)
+    {
+        $Image = new Image($imageID);
+        if (!$Image->isValid()) {
+            return;
+        }
+        $name = (string)$Image->get('name');
+        $generation = (int)$Image->get('generation');
+        self::outall(
+            sprintf(
+                ' * %s: %s, %s: %d',
+                _('Trying image verification for'),
+                $name,
+                _('ID'),
+                $imageID
+            )
+        );
+        // The shared answer: the replicator asks the same question
+        // (ImageIntegrity::isBeingCaptured()).
+        if (ImageIntegrity::isBeingCaptured($imageID)) {
+            self::outall(
+                sprintf(' | %s: %s', $name, _('A capture is queued or running'))
+            );
+            return;
+        }
+        $folder = self::imageFolder(
+            (string)$StorageNode->ftppath,
+            (string)$Image->get('path')
+        );
+        $canBuild = false;
+        if (null !== $folder) {
+            $primaryGroups = array_map(
+                'intval',
+                (array)Route::getIds(
+                    'imageassociation',
+                    ['imageID' => $imageID, 'primary' => 1],
+                    'storagegroupID'
+                )
+            );
+            $canBuild = 1 === (int)$StorageNode->isMaster
+                && in_array((int)$StorageNode->storagegroupID, $primaryGroups, true);
+        }
+        // The request path and the full pass both come here, so both are held
+        // to IMAGEVERIFYMAXJOBS.
+        self::withSlot(
+            function () use (
+                $StorageNode,
+                $imageID,
+                $name,
+                $generation,
+                $folder,
+                $canBuild,
+                $tick
+            ) {
+                return self::serveImage(
+                    new ImageVerificationManager(),
+                    new ImageManifestFileManager(),
+                    (int)$StorageNode->id,
+                    $imageID,
+                    $name,
+                    $generation,
+                    $folder,
+                    (string)$StorageNode->ftppath,
+                    $canBuild,
+                    function () use ($imageID, $generation) {
+                        return self::currentGeneration($imageID) === $generation;
+                    },
+                    $tick,
+                    (string)$StorageNode->name
+                );
+            },
+            (int)self::getSetting('IMAGEVERIFYMAXJOBS'),
+            $name
+        );
+    }
+    /**
+     * Runs one verification inside a cluster-wide slot (IMAGEVERIFYMAXJOBS).
+     *
+     * With the cap on and every slot taken, it waits SLOT_WAIT seconds and
+     * tries again. The wait is logged once for each image, not each retry. The
+     * slot is released in `finally`, so a throw from the verification cannot
+     * keep it. The connection must stay open while the slot is held: a
+     * silent reconnect drops the lock, which makes the cap soft and never
+     * unsafe (see VerifySlots).
+     *
+     * @param callable $serve The verification: returns its own result.
+     * @param int      $max   IMAGEVERIFYMAXJOBS; 0 is no cap.
+     * @param string   $name  The image name, for the log.
+     *
+     * @return mixed What $serve returns
+     */
+    public static function withSlot(callable $serve, $max, $name)
+    {
+        $slot = VerifySlots::acquire($max);
+        if (null === $slot) {
+            self::outall(
+                sprintf(
+                    ' | %s: %s',
+                    $name,
+                    _('All verification slots are in use, so this check waits for one')
+                )
+            );
+        }
+        while (null === $slot) {
+            if (null !== self::$slotSleeper) {
+                (self::$slotSleeper)(self::SLOT_WAIT);
+            } else {
+                sleep(self::SLOT_WAIT);
+            }
+            $slot = VerifySlots::acquire($max);
+        }
+        try {
+            return $serve();
+        } finally {
+            VerifySlots::release($slot);
+        }
+    }
+    /**
+     * Verifies one image folder on one node and records the result.
+     *
+     * The part of _verifyImage() that reads the flag, hashes, and writes the
+     * row. It takes its stores as arguments so a test drives the real code.
+     *
+     * A DUE pass (ImageIntegrity::DUE, served by the 60 second look: $tick)
+     * can run before the copy that marked it is complete: the replicator
+     * marks at delete time, and lftp copies after, and can stall on a retry.
+     * A due pass records only a Verified result. Any other result (a file
+     * missing, young, unreadable, or partial and failing on size or hash)
+     * writes no row and leaves the flag. The row keeps its last state and the
+     * next look retries. The full pass (not $tick) always records, so a copy that
+     * genuinely fails is shown after at most one full pass.
+     *
+     * A SCHEDULED pass (ImageIntegrity::SCHEDULED) hashes every file again,
+     * like a REQUESTED one, and records every result, from the look as well,
+     * except Unavailable: a young file (a file still written, or just
+     * recopied) gives that result, so the look keeps the flag and tries again.
+     * A real Failed result is recorded. The row keeps its state until then,
+     * so a deploy under Require Verified is not refused while the check runs.
+     *
+     * @param object        $verifications The ImageVerificationManager.
+     * @param object        $manifests     The ImageManifestFileManager.
+     * @param int           $nodeID        The node.
+     * @param int           $imageID       The image.
+     * @param string        $name          The image name, for the log.
+     * @param int           $generation    The image's generation now.
+     * @param string|null   $folder        See verifyFolder(); null when the
+     *                                     image path is not valid.
+     * @param string        $root          The node's ftppath.
+     * @param bool          $canBuild      See verifyFolder().
+     * @param callable|null $isCurrent     See verifyFolder().
+     * @param bool          $tick          True from the 60 second look.
+     * @param string        $nodeName      The node's name, for the audit rows.
+     *
+     * @return bool True when a row was written
+     */
+    public static function serveImage(
+        $verifications,
+        $manifests,
+        $nodeID,
+        $imageID,
+        $name,
+        $generation,
+        $folder,
+        $root,
+        $canBuild,
+        $isCurrent,
+        $tick,
+        $nodeName
+    ) {
+        // How the node reads in an audit row.
+        $nodeLabel = self::_nodeLabel($nodeName, $nodeID);
+        // The clock of the database, taken before the flag is read: a
+        // request that arrives later than this keeps its flag (R6).
+        $passStart = $verifications->dbNow();
+        $flag = $verifications->requestedFlag($imageID, $nodeID);
+        // An administrator's request and the schedule both read every file
+        // again. Only the request shows Pending; a scheduled pass keeps the
+        // row's state until it has a result.
+        $force = ImageIntegrity::REQUESTED === $flag
+            || ImageIntegrity::SCHEDULED === $flag;
+        $started = time();
+        if (null === $folder) {
+            $result = [
+                'state' => ImageIntegrity::UNAVAILABLE,
+                'failures' => [],
+                'message' => _('The image path is not valid.')
+            ];
+        } else {
+            $result = self::verifyFolder(
+                $nodeID,
+                $imageID,
+                $generation,
+                $folder,
+                $root,
+                $force,
+                $canBuild,
+                $manifests,
+                $isCurrent,
+                ImageIntegrity::REQUESTED === $flag
+            );
+        }
+        // The manifest was written, whatever becomes of the result below, so
+        // the row is written here (#2429, ADR 0021).
+        if (!empty($result['built'])) {
+            self::_auditImage(
+                Audit::IMAGE_BASELINE_CREATED,
+                Audit::SOURCE_IMAGE_VERIFY,
+                $imageID,
+                $name,
+                sprintf(
+                    'Baseline built for generation %d on node %s',
+                    $generation,
+                    $nodeLabel
+                )
+            );
+        }
+        // A recapture during the pass makes every hash above the old
+        // generation's. Nothing is written for the image: the next pass
+        // starts from the new generation (R6).
+        if (!empty($result['superseded'])
+            || (null !== $isCurrent && !$isCurrent())
+        ) {
+            self::outall(
+                sprintf(
+                    ' | %s: %s',
+                    $name,
+                    _('The image changed during the check, so no result is written')
+                )
+            );
+            return false;
+        }
+        // A due pass from the look: the copy may still be on its way. A
+        // missing file, a young file and a partial file that lftp left
+        // waiting on a retry all look like a failure here, so the look
+        // records only a Verified result. Anything else keeps the flag and
+        // the last state: the next look tries again, and the full pass, which
+        // always records, has the last word.
+        // A scheduled pass is withheld for one result only: Unavailable,
+        // which is what a young file gives (a file still being written, or
+        // just recopied). A real Failed result from a scheduled pass is
+        // recorded. The flag stays, so the look retries the young file.
+        if ($tick
+            && (
+                (ImageIntegrity::DUE === $flag
+                    && ImageIntegrity::VERIFIED !== $result['state'])
+                || (ImageIntegrity::SCHEDULED === $flag
+                    && ImageIntegrity::UNAVAILABLE === $result['state'])
+            )
+        ) {
+            self::outall(
+                sprintf(
+                    ' | %s: %s',
+                    $name,
+                    _('The copy is not confirmed yet, so no result is written; the next look tries again')
+                )
+            );
+            // When the scheduled pass read files and only young ones are
+            // left, its forced read is done: those files now have a fresh
+            // hash. Keeping SCHEDULED would read the whole image again on
+            // every look while the young file settles, so it drops to DUE,
+            // which reads only what changed. A pass that read nothing (the
+            // folder cannot be read) keeps SCHEDULED, so the forced read
+            // still happens once the folder is back.
+            if (ImageIntegrity::SCHEDULED === $flag
+                && ($result['read'] ?? 0) > 0
+            ) {
+                $verifications->demoteScheduled($imageID, $nodeID);
+            }
+            return false;
+        }
+        // The repair window (IMAGEVERIFYREPAIR, #2429). After the replicator
+        // deleted and recopied a file here, the copy is on its way, and the
+        // pass can read it before lftp is done. For one full pass interval
+        // any pass, the full pass included, records only a Verified result.
+        // The row stays Pending. When the window has passed, a Failed result
+        // is recorded as usual. Off reads nothing here.
+        // An administrator's request (REQUESTED) is exempt: the administrator
+        // asked for the truth, and a withheld forced pass would read every
+        // file again on each 60 second look for the whole window.
+        if (ImageIntegrity::VERIFIED !== $result['state']
+            && ImageIntegrity::REQUESTED !== $flag
+            && static::_repairEnabled('Image')
+            && $verifications->repairWindowOpen(
+                $imageID,
+                $nodeID,
+                self::_repairWindowSeconds()
+            )
+        ) {
+            self::outall(
+                sprintf(
+                    ' | %s: %s',
+                    $name,
+                    _('The copy is being repaired; no result is written yet')
+                )
+            );
+            // A scheduled pass already read every file. Keeping SCHEDULED
+            // would force that full read on every look, so it drops to DUE,
+            // which reads only what changed (as for a young file above).
+            if (ImageIntegrity::SCHEDULED === $flag) {
+                $verifications->demoteScheduled($imageID, $nodeID);
+            }
+            return false;
+        }
+        $now = self::storageNow();
+        $values = [
+            'generation' => $generation,
+            'state' => $result['state'],
+            'lastAttempt' => $now,
+            'duration' => max(0, time() - $started),
+            // The true count and a capped list (ImageIntegrity).
+            'failures' => ImageIntegrity::encodeFailures($result['failures']),
+            'message' => mb_substr((string)$result['message'], 0, 1000)
+        ];
+        if (ImageIntegrity::VERIFIED === $result['state']) {
+            $values['lastSuccess'] = $now;
+            $values['lastSuccessGeneration'] = $generation;
+            // When the oldest file of the copy was read. Only a Verified
+            // result moves it, so a Failed pass keeps the last good read.
+            $values['readAt'] = $result['readAt'] ?? null;
+            // A Verified copy is repaired: the window closes and the count
+            // starts over (IMAGEVERIFYREPAIR, #2429).
+            $values['repairAt'] = null;
+            $values['repairAttempts'] = 0;
+        }
+        if (ImageIntegrity::FAILED === $result['state']
+            && (!static::_repairEnabled('Image')
+                || !$verifications->repairWindowOpen(
+                    $imageID,
+                    $nodeID,
+                    self::_repairWindowSeconds()
+                ))
+        ) {
+            // A Failed result after the window, or with the setting off (no
+            // window applies), ends the repair. Clear the window, or a later
+            // Verified result (an admin's fix by hand) would read as the end
+            // of a repair that is not running. The
+            // count stays, so the cap holds. An administrator's Failed
+            // INSIDE the window keeps it: lftp may still finish the recopy,
+            // and the Verified result after it ends that repair.
+            $values['repairAt'] = null;
+        }
+        // A Verified result is written only if the replicator did not mark
+        // the copy as repairing after this pass began reading (#2429). The
+        // pass read a file that may be deleted since, so its Verified result
+        // would overwrite Pending, and the copy would show Verified with a
+        // file missing. The test is in the one upsert (record()). The row
+        // stays Pending and DUE, and the next look reads again.
+        $guarded = ImageIntegrity::VERIFIED === $result['state']
+            && static::_repairEnabled('Image');
+        // The row as it is before this result replaces it (#2429, ADR 0021):
+        // a Failed result is an event only when the copy was not already
+        // Failed at this generation, and a Verified result ends a repair
+        // only when a repair was running: the row has an attempt at this
+        // generation and a window time. A distribution has no attempt, and a
+        // repair that ended in Failed after its window has no window time.
+        $before = (ImageIntegrity::FAILED === $result['state']
+            || ImageIntegrity::VERIFIED === $result['state'])
+            ? $verifications->currentRow($imageID, $nodeID)
+            : null;
+        $repairEnded = ImageIntegrity::VERIFIED === $result['state']
+            && null !== $before
+            && $before['repairAttempts'] > 0
+            && (int)$generation === (int)$before['generation']
+            && null !== $before['repairAt'];
+        $verifications->record(
+            $imageID,
+            $nodeID,
+            $values,
+            $guarded ? $passStart : null
+        );
+        if ($guarded
+            && $verifications->repairedAfter($imageID, $nodeID, $passStart)
+        ) {
+            self::outall(
+                sprintf(
+                    ' | %s: %s',
+                    $name,
+                    _('The copy changed during the check; no result is written')
+                )
+            );
+            return false;
+        }
+        if (ImageIntegrity::FAILED === $result['state']
+            && !(null !== $before
+                && ImageIntegrity::FAILED === $before['state']
+                && (int)$generation === (int)$before['generation'])
+        ) {
+            // The change to Failed only: a repeated Failed at this
+            // generation writes nothing. The text names the node and the
+            // first problem, never the whole list.
+            $first = $result['failures'][0] ?? ['path' => '', 'problem' => ''];
+            self::_auditImage(
+                Audit::IMAGE_VERIFY_FAILED,
+                Audit::SOURCE_IMAGE_VERIFY,
+                $imageID,
+                $name,
+                sprintf(
+                    'Verification failed on node %s: %d problem(s), first: %s %s',
+                    $nodeLabel,
+                    count($result['failures']),
+                    $first['problem'],
+                    $first['path']
+                ),
+                Audit::FAILED
+            );
+        }
+        if ($repairEnded) {
+            // The copy the replicator repaired has verified.
+            self::_auditImage(
+                Audit::IMAGE_REPAIR_SUCCEEDED,
+                Audit::SOURCE_IMAGE_VERIFY,
+                $imageID,
+                $name,
+                sprintf('Repair verified on node %s', $nodeLabel)
+            );
+        }
+        // Only the request this pass served: a later one keeps its flag.
+        $verifications->clearRequested($imageID, $nodeID, $passStart);
+        self::outall(
+            sprintf(
+                ' | %s: %s %s',
+                $name,
+                $result['state'],
+                $result['message']
+            )
+        );
+        return true;
+    }
+    /**
+     * Runs the service.
+     *
+     * @return void
+     */
+    public function serviceRun()
+    {
+        $this->_commonOutput();
+        parent::serviceRun();
+    }
+}

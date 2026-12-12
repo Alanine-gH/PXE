@@ -1,0 +1,628 @@
+<?php
+/**
+ * Network scope manager.
+ *
+ * PHP version 7.4+
+ *
+ * @category NetworkScopeManager
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+
+namespace FOG\Managers;
+
+use FOG\Net\NetworkScopes;
+
+/**
+ * Network scope manager.
+ *
+ * Two jobs. The DHCP Scopes page stores and reads scopes with add(), edit(),
+ * setEnabled(), remove() and listing(). FOGNetworkServices (root, on the
+ * master node) reads the enabled rows with enabled() and records what
+ * happened with setStates().
+ *
+ * NO UPSERT. The table has a unique key on the name and one on (network,
+ * prefix). add() and edit() are plain INSERT and UPDATE, never ON DUPLICATE
+ * KEY UPDATE or REPLACE, so a duplicate is an exception the page shows
+ * (duplicateField()) and it can never overwrite another row.
+ *
+ * @category NetworkScopeManager
+ * @package  FOGProject
+ * @author   Tom Elliott <tommygunsster@gmail.com>
+ * @license  http://opensource.org/licenses/gpl-3.0 GPLv3
+ * @link     https://fogproject.org
+ */
+class NetworkScopeManager extends NetworkRowManager
+{
+    /**
+     * The table name.
+     *
+     * @var string
+     */
+    public $tablename = 'networkScopes';
+    /**
+     * The column prefix of the table.
+     *
+     * @var string
+     */
+    const PREFIX = 'ns';
+    /**
+     * The MySQL error for a table that does not exist (before step 498).
+     *
+     * @var int
+     */
+    const TABLE_MISSING = 1146;
+    /**
+     * The columns of a read.
+     *
+     * @var string
+     */
+    const COLUMNS = '`nsID`,`nsName`,`nsDescription`,`nsVLAN`,`nsKind`,'
+        . '`nsInterface`,`nsNetwork`,`nsPrefix`,`nsRangeStart`,`nsRangeEnd`,'
+        . '`nsRouter`,`nsDNS`,`nsLeaseTime`,`nsEnabled`,`nsState`,'
+        . '`nsMessage`,`nsUpdatedAt`,`nsRegProfileID`,`nsFamily`';
+    /**
+     * Turns a table row into the shape the page and the daemon read.
+     *
+     * @param array $r the row
+     *
+     * @return array id, name, description, vlan (null for none), kind,
+     *               interface, network, prefix, rangeStart, rangeEnd, router,
+     *               dns, leaseTime (null for none), enabled, state, message,
+     *               updatedAt (null for none), regProfileID (null for none),
+     *               family (v4 or v6), storageNodeIDs (the explicit site
+     *               storage nodes, ascending; [] for none)
+     */
+    protected function _shape(array $r, array $nodeIDs = [])
+    {
+        return [
+            'id' => (int)$r['nsID'],
+            'name' => (string)$r['nsName'],
+            'description' => (string)$r['nsDescription'],
+            'vlan' => null === $r['nsVLAN'] ? null : (int)$r['nsVLAN'],
+            'kind' => (string)$r['nsKind'],
+            'interface' => (string)$r['nsInterface'],
+            'network' => (string)$r['nsNetwork'],
+            'prefix' => (int)$r['nsPrefix'],
+            'rangeStart' => (string)$r['nsRangeStart'],
+            'rangeEnd' => (string)$r['nsRangeEnd'],
+            'router' => (string)$r['nsRouter'],
+            'dns' => (string)$r['nsDNS'],
+            'leaseTime' => null === $r['nsLeaseTime']
+                ? null
+                : (int)$r['nsLeaseTime'],
+            'enabled' => 1 === (int)$r['nsEnabled'],
+            'state' => (string)$r['nsState'],
+            'message' => (string)$r['nsMessage'],
+            'updatedAt' => null === $r['nsUpdatedAt']
+                ? null
+                : (string)$r['nsUpdatedAt'],
+            'regProfileID' => null === $r['nsRegProfileID']
+                ? null
+                : (int)$r['nsRegProfileID'],
+            'family' => (string)($r['nsFamily'] ?? 'v4'),
+            'storageNodeIDs' => $nodeIDs,
+        ];
+    }
+    /**
+     * The explicit site storage nodes of scopes, in one query.
+     *
+     * @param array $ids the scope ids
+     *
+     * @return array scope id => node ids, ascending; a scope with none has
+     *               no key
+     */
+    private function _nodesOf(array $ids)
+    {
+        if ([] === $ids) {
+            return [];
+        }
+        $rows = (array)self::$DB->query(
+            'SELECT `nsnScopeID`,`nsnNodeID` FROM `networkScopeNodes` '
+            . 'WHERE `nsnScopeID` IN (' . implode(',', array_map('intval', $ids))
+            . ') ORDER BY `nsnNodeID`'
+        )->fetch('', 'fetch_all')->get();
+        $nodes = [];
+        foreach ($rows as $row) {
+            $nodes[(int)$row['nsnScopeID']][] = (int)$row['nsnNodeID'];
+        }
+        return $nodes;
+    }
+    /**
+     * Replaces the explicit site storage nodes of a scope.
+     *
+     * @param int   $id      the scope id
+     * @param array $nodeIDs the node ids; [] names none
+     *
+     * @return void
+     */
+    private function _setNodes($id, array $nodeIDs)
+    {
+        $db = self::$DB->link();
+        $db->prepare(
+            'DELETE FROM `networkScopeNodes` WHERE `nsnScopeID` = ?'
+        )->execute([(int)$id]);
+        $insert = $db->prepare(
+            'INSERT INTO `networkScopeNodes` (`nsnScopeID`,`nsnNodeID`) '
+            . 'VALUES (?,?)'
+        );
+        foreach (array_unique(array_map('intval', $nodeIDs)) as $nodeID) {
+            $insert->execute([(int)$id, $nodeID]);
+        }
+    }
+    /**
+     * The values of a write, in the order of the placeholders of add() and
+     * edit().
+     *
+     * @param array $values the VALIDATED row, NetworkScopes::validate(),
+     *                      and regProfileID (NetworkScopes::regProfile());
+     *                      a row with no regProfileID names no profile
+     *
+     * @return array name, description, vlan, kind, interface, network, prefix,
+     *               rangeStart, rangeEnd, router, dns, leaseTime,
+     *               regProfileID, family (v4 when the row has none)
+     */
+    private function _bind(array $values)
+    {
+        return [
+            (string)$values['name'],
+            (string)$values['description'],
+            null === $values['vlan'] ? null : (int)$values['vlan'],
+            (string)$values['kind'],
+            (string)$values['interface'],
+            (string)$values['network'],
+            (int)$values['prefix'],
+            (string)$values['rangeStart'],
+            (string)$values['rangeEnd'],
+            (string)$values['router'],
+            (string)$values['dns'],
+            null === $values['leaseTime'] ? null : (int)$values['leaseTime'],
+            empty($values['regProfileID']) ? null : (int)$values['regProfileID'],
+            'v6' === ($values['family'] ?? 'v4') ? 'v6' : 'v4',
+        ];
+    }
+    /**
+     * Stores a new scope.
+     *
+     * A plain INSERT. A name or a subnet that is already used makes the
+     * unique key refuse it, and the PDOException reaches the caller.
+     *
+     * @param array  $values the VALIDATED row, NetworkScopes::validate(), and
+     *                       storageNodeIDs (NetworkScopes::storageNodes());
+     *                       a row with none names no explicit site nodes.
+     *                       enabled (bool) is optional: absent means true
+     * @param int    $userId the acting user's id, 0 when there is none
+     * @param string $now    the storage-zone datetime; only a test passes it
+     *
+     * @return int the id of the new row
+     */
+    public function add(array $values, $userId, $now = null)
+    {
+        $now = null === $now ? self::storageNow() : (string)$now;
+        $db = self::$DB->link();
+        // One transaction: the row and its site nodes commit or fail
+        // together, so a refused node never leaves a scope with no nodes.
+        return (int)self::$DB->transaction(
+            function () use ($db, $values, $userId, $now) {
+                $db->prepare(
+                    'INSERT INTO `networkScopes` (`nsName`,`nsDescription`,'
+                    . '`nsVLAN`,`nsKind`,`nsInterface`,`nsNetwork`,`nsPrefix`,'
+                    . '`nsRangeStart`,`nsRangeEnd`,`nsRouter`,`nsDNS`,'
+                    . '`nsLeaseTime`,`nsRegProfileID`,`nsFamily`,`nsCreatedBy`,'
+                    . '`nsCreatedAt`,`nsEnabled`) '
+                    . 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+                )->execute(
+                    array_merge(
+                        $this->_bind($values),
+                        [
+                            (int)$userId > 0 ? (int)$userId : null,
+                            $now,
+                            // A site-only scope (no DHCP data) is stored
+                            // disabled in the same statement, so the daemon
+                            // never reads it enabled. A row that says
+                            // nothing is enabled, as the column default is.
+                            ($values['enabled'] ?? true) ? 1 : 0
+                        ]
+                    )
+                );
+                $id = (int)$db->lastInsertId();
+                $this->_setNodes(
+                    $id,
+                    (array)($values['storageNodeIDs'] ?? [])
+                );
+                return $id;
+            }
+        );
+    }
+    /**
+     * Changes a scope, and makes it pending again.
+     *
+     * A plain UPDATE: a name or a subnet that another row holds is refused by
+     * the unique key, and the PDOException reaches the caller.
+     *
+     * @param int    $id     the row id
+     * @param array  $values the VALIDATED row; its storageNodeIDs REPLACE the
+     *                       scope's explicit site nodes, so every write
+     *                       passes them and an empty list clears them
+     * @param string $now    the storage-zone datetime; only a test passes it
+     *
+     * @return void
+     */
+    public function edit($id, array $values, $now = null)
+    {
+        $now = null === $now ? self::storageNow() : (string)$now;
+        // One transaction: the UPDATE comes first, so a name or subnet the
+        // unique key refuses leaves the old site nodes in place.
+        self::$DB->transaction(
+            function () use ($id, $values, $now) {
+                self::$DB->link()->prepare(
+                    'UPDATE `networkScopes` SET `nsName` = ?,'
+                    . '`nsDescription` = ?,'
+                    . '`nsVLAN` = ?,`nsKind` = ?,`nsInterface` = ?,'
+                    . '`nsNetwork` = ?,'
+                    . '`nsPrefix` = ?,`nsRangeStart` = ?,`nsRangeEnd` = ?,'
+                    . '`nsRouter` = ?,`nsDNS` = ?,`nsLeaseTime` = ?,'
+                    . '`nsRegProfileID` = ?,`nsFamily` = ?,'
+                    . '`nsState` = ?,`nsMessage` = ?,`nsUpdatedAt` = '
+                    . self::_nextUpdate() . ' WHERE `nsID` = ?'
+                )->execute(
+                    array_merge(
+                        $this->_bind($values),
+                        ['pending', '', $now, $now, (int)$id]
+                    )
+                );
+                $this->_setNodes(
+                    $id,
+                    (array)($values['storageNodeIDs'] ?? [])
+                );
+            }
+        );
+    }
+    /**
+     * One scope, with its explicit site storage nodes. This replaces
+     * NetworkRowManager::find(), which cannot read them.
+     *
+     * @param int $id the row id
+     *
+     * @return array|null the _shape() of it, null when there is none
+     */
+    public function find($id)
+    {
+        $st = self::$DB->link()->prepare(
+            'SELECT ' . self::COLUMNS . ' FROM `networkScopes`'
+            . ' WHERE `nsID` = ?'
+        );
+        $st->execute([(int)$id]);
+        $r = $st->fetch(\PDO::FETCH_ASSOC);
+        $st->closeCursor();
+        if (false === $r) {
+            return null;
+        }
+        $nodes = $this->_nodesOf([(int)$r['nsID']]);
+        return $this->_shape($r, $nodes[(int)$r['nsID']] ?? []);
+    }
+    /**
+     * Every scope, for the checks of a new or changed one.
+     *
+     * Not scoped: a duplicate is a duplicate whatever the user can see.
+     *
+     * @return array each the _shape() of a row
+     */
+    public function all()
+    {
+        return $this->_select('', 0);
+    }
+    /**
+     * The enabled scopes, the ones the daemon writes to the file.
+     *
+     * @return array each the _shape() of a row (the daemon reads id, name,
+     *               kind, interface, network, prefix, rangeStart, rangeEnd,
+     *               router, dns, leaseTime, state, message, updatedAt),
+     *               oldest first, at most NetworkScopes::MAX_SCOPES
+     */
+    public function enabled()
+    {
+        return $this->_select('WHERE `nsEnabled` = 1', NetworkScopes::MAX_SCOPES);
+    }
+    /**
+     * The scopes that name a registration profile, enabled or not. A
+     * disabled scope still counts: the binding is about the profile.
+     *
+     * @return array each the _shape() of a row, at most
+     *               NetworkScopes::MAX_SCOPES
+     */
+    public function bound()
+    {
+        return $this->_select(
+            'WHERE `nsRegProfileID` IS NOT NULL',
+            NetworkScopes::MAX_SCOPES
+        );
+    }
+    /**
+     * The networks each limited menu entry is limited to (#2313), enabled
+     * scopes or not: the limit is about the network, as bound() is.
+     *
+     * The rows are bounded by the entries times the scopes, so there is no
+     * LIMIT: a cut list would show an entry that lost its row everywhere.
+     *
+     * @return array|null each menuID, network and prefix; [] when no entry
+     *                    is limited, and also before step 498 made the
+     *                    table. null when the read failed: that is NOT
+     *                    "none", and the boot menu fails closed on it.
+     */
+    public function menuLimits()
+    {
+        $result = self::$DB->query(
+            'SELECT `pmsMenuID` AS `menuID`,`nsNetwork` AS `network`,'
+            . '`nsPrefix` AS `prefix` FROM `pxeMenuScopes` '
+            . 'INNER JOIN `networkScopes` ON `nsID` = `pmsScopeID` '
+            . 'ORDER BY `pmsMenuID`,`pmsScopeID`'
+        );
+        if (false !== $result->error) {
+            return self::TABLE_MISSING === (int)$result->errorCode ? [] : null;
+        }
+        $result = $result->fetch('', 'fetch_all');
+        if (false !== $result->error) {
+            return null;
+        }
+        return (array)$result->get();
+    }
+    /**
+     * How many menu entries are limited to each scope, in one query.
+     *
+     * @return array scope id => count; a scope no entry names has no key. A
+     *               failed read gives [], for a count on a page.
+     */
+    public function menuCounts()
+    {
+        $result = self::$DB->query(
+            'SELECT `pmsScopeID` AS `scope`,COUNT(*) AS `n` '
+            . 'FROM `pxeMenuScopes` GROUP BY `pmsScopeID`'
+        );
+        if (false !== $result->error) {
+            return [];
+        }
+        $counts = [];
+        foreach ((array)$result->fetch(\PDO::FETCH_ASSOC, 'fetch_all')->get() as $row) {
+            $counts[(int)$row['scope']] = (int)$row['n'];
+        }
+        return $counts;
+    }
+    /**
+     * The ids of the scopes a menu entry is limited to.
+     *
+     * @param int $menuID the menu entry id
+     *
+     * @return int[] ascending; [] for every network
+     */
+    public function menuScopeIDs($menuID)
+    {
+        $rows = (array)self::$DB
+            ->query(
+                'SELECT `pmsScopeID` FROM `pxeMenuScopes` '
+                . 'WHERE `pmsMenuID` = :menu ORDER BY `pmsScopeID`',
+                [],
+                [':menu' => (int)$menuID]
+            )
+            ->fetch(\PDO::FETCH_ASSOC, 'fetch_all')
+            ->get();
+        return array_map(
+            function ($row) {
+                return (int)$row['pmsScopeID'];
+            },
+            $rows
+        );
+    }
+    /**
+     * Every menu limit: which menu entry is limited to which scope, for the
+     * network profile export (#2313).
+     *
+     * @return array each menuID and scopeID; [] when no entry is limited,
+     *               and when the table does not exist yet
+     */
+    public function menuPairs()
+    {
+        $result = self::$DB->query(
+            'SELECT `pmsMenuID`,`pmsScopeID` FROM `pxeMenuScopes` '
+            . 'ORDER BY `pmsMenuID`,`pmsScopeID`'
+        );
+        if (false !== $result->error) {
+            return [];
+        }
+        $pairs = [];
+        foreach ((array)$result->fetch(\PDO::FETCH_ASSOC, 'fetch_all')->get() as $row) {
+            $pairs[] = [
+                'menuID' => (int)$row['pmsMenuID'],
+                'scopeID' => (int)$row['pmsScopeID']
+            ];
+        }
+        return $pairs;
+    }
+    /**
+     * The iPXE menu entries by name, for the network profile (#2313).
+     *
+     * @return array menu id => name
+     */
+    public function menuNames()
+    {
+        $menus = [];
+        $rows = (array)self::$DB->query(
+            'SELECT `pxeID`,`pxeName` FROM `pxeMenu`'
+        )->fetch('', 'fetch_all')->get();
+        foreach ($rows as $row) {
+            $menus[(int)$row['pxeID']] = (string)$row['pxeName'];
+        }
+        return $menus;
+    }
+    /**
+     * The menu entries that a registration profile owns, for the network
+     * profile (#2313). Their networks are the profile's: the iPXE form
+     * refuses to change them.
+     *
+     * @return array menu id => the name of the owning profile
+     */
+    public function managedMenus()
+    {
+        $managed = [];
+        $rows = (array)self::$DB->query(
+            'SELECT `rpMenuID`,`rpName` FROM `regProfiles` '
+            . 'WHERE `rpMenuID` IS NOT NULL'
+        )->fetch('', 'fetch_all')->get();
+        foreach ($rows as $row) {
+            $managed[(int)$row['rpMenuID']] = (string)$row['rpName'];
+        }
+        return $managed;
+    }
+    /**
+     * The registration profiles a scope can name (#2313).
+     *
+     * @return array id => ['name' => text, 'enabled' => bool], by name
+     */
+    public function regProfiles()
+    {
+        $rows = (array)self::$DB->query(
+            'SELECT `rpID`,`rpName`,`rpEnabled` FROM `regProfiles` '
+            . 'ORDER BY `rpName`'
+        )->fetch('', 'fetch_all')->get();
+        $profiles = [];
+        foreach ($rows as $row) {
+            $profiles[(int)$row['rpID']] = [
+                'name' => (string)$row['rpName'],
+                'enabled' => 1 === (int)$row['rpEnabled'],
+            ];
+        }
+        return $profiles;
+    }
+    /**
+     * The storage nodes a scope can prefer.
+     *
+     * @return array id => ['name' => node name, 'group' => group name,
+     *               'address' => the node's ngmHostname], by group name,
+     *               then node name
+     */
+    public function storageNodes()
+    {
+        $rows = (array)self::$DB->query(
+            'SELECT `ngmID`,`ngmMemberName`,`ngmHostname`,`ngName` '
+            . 'FROM `nfsGroupMembers` '
+            . 'INNER JOIN `nfsGroups` ON `ngmGroupID` = `ngID` '
+            . 'ORDER BY `ngName`,`ngmMemberName`'
+        )->fetch('', 'fetch_all')->get();
+        $nodes = [];
+        foreach ($rows as $row) {
+            $nodes[(int)$row['ngmID']] = [
+                'name' => (string)$row['ngmMemberName'],
+                'group' => (string)$row['ngName'],
+                'address' => (string)$row['ngmHostname']
+            ];
+        }
+        return $nodes;
+    }
+    /**
+     * Limits a menu entry to the scopes another entry is limited to.
+     *
+     * @param int $fromID the entry to copy from
+     * @param int $toID   the entry to limit
+     *
+     * @return int|false how many rows were copied, 0 when the original is
+     *                   limited to none; false when the write failed
+     */
+    public function copyMenuScopes($fromID, $toID)
+    {
+        $result = self::$DB->query(
+            'INSERT INTO `pxeMenuScopes` (`pmsMenuID`,`pmsScopeID`) '
+            . 'SELECT :to, `pmsScopeID` FROM `pxeMenuScopes` '
+            . 'WHERE `pmsMenuID` = :from',
+            [],
+            [':to' => (int)$toID, ':from' => (int)$fromID]
+        );
+        return false === $result->error
+            ? (int)self::$DB->affectedRows()
+            : false;
+    }
+    /**
+     * Replaces the scopes a menu entry is limited to, in one transaction.
+     *
+     * @param int   $menuID the menu entry id
+     * @param int[] $ids    the scope ids, from NetworkScopes::menuScopes();
+     *                      [] limits it to none
+     *
+     * @throws \Throwable when a write failed; nothing is changed then
+     *
+     * @return void
+     */
+    public function setMenuScopes($menuID, array $ids)
+    {
+        self::$DB->transaction(
+            function () use ($menuID, $ids) {
+                self::$DB->query(
+                    'DELETE FROM `pxeMenuScopes` WHERE `pmsMenuID` = :menu',
+                    [],
+                    [':menu' => (int)$menuID]
+                );
+                foreach ($ids as $id) {
+                    self::$DB->query(
+                        'INSERT INTO `pxeMenuScopes` (`pmsMenuID`,`pmsScopeID`)'
+                        . ' VALUES (:menu, :scope)',
+                        [],
+                        [':menu' => (int)$menuID, ':scope' => (int)$id]
+                    );
+                }
+            }
+        );
+    }
+    /**
+     * Every scope, for the page.
+     *
+     * @return array each the _shape() of a row, oldest first, at most
+     *               NetworkScopes::MAX_SCOPES
+     */
+    public function listing()
+    {
+        return $this->_select('', NetworkScopes::MAX_SCOPES);
+    }
+    /**
+     * Reads rows, oldest first.
+     *
+     * @param string $where a fixed WHERE clause, '' for none
+     * @param int    $limit the most rows, 0 for no limit
+     *
+     * @return array each the _shape() of a row
+     */
+    private function _select($where, $limit)
+    {
+        $rows = (array)self::$DB
+            ->query(
+                'SELECT ' . self::COLUMNS . ' FROM `networkScopes` '
+                . $where . ' ORDER BY `nsID`'
+                . ($limit > 0 ? ' LIMIT ' . (int)$limit : '')
+            )
+            ->fetch('', 'fetch_all')
+            ->get();
+        // One query for the explicit site nodes of every row, not one per row.
+        $nodes = $this->_nodesOf(array_column($rows, 'nsID'));
+        $shaped = [];
+        foreach ($rows as $row) {
+            $shaped[] = $this->_shape($row, $nodes[(int)$row['nsID']] ?? []);
+        }
+        return $shaped;
+    }
+    /**
+     * Which field a duplicate-key exception is about.
+     *
+     * @param \Throwable $e what add() or edit() threw
+     *
+     * @return string 'name' or 'network' for a duplicate of that key; '' for
+     *                any other error
+     */
+    public static function duplicateField(\Throwable $e)
+    {
+        $text = self::_duplicateText($e);
+        if (false !== strpos($text, 'nsName')) {
+            return 'name';
+        }
+        return false !== strpos($text, 'nsNetwork') ? 'network' : '';
+    }
+}

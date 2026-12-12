@@ -1,0 +1,67 @@
+# ---------------------------------------------------------------------------
+# 行尾处理
+# ---------------------------------------------------------------------------
+# 本仓库的脚本要在 Linux 上直接执行（DRBL/Clonezilla 的 sbin/ 脚本、
+# FOG 的 installfog.sh 等），而 Windows 检出的文件带 CRLF——那样在
+# Linux 上会报 "not found" 或直接执行失败。
+#
+# 用 `text` 而**不**用 `text eol=lf`：
+#
+#   text          入库时把 CRLF 规范化为 LF；工作区**不动**
+#   text eol=lf   入库规范化，且工作区也被改写成 LF
+#
+# 顶层仓库的 git add 会遍历子目录，若用 eol=lf，Git 会把工作区里的
+# CRLF 文件**真的改写成 LF**——那会污染这 5 个子仓库（它们的索引里
+# 存的是 CRLF，改完工作区后子仓库会显示上百个 M）。
+# `text` 只影响入库内容，不碰工作区。
+#
+# `text=auto` 让 Git **按内容判断**文本与二进制：文本文件规范化入库，
+# 二进制文件原样保存。这比逐个列扩展名可靠——DRBL/Clonezilla 的
+# sbin/ 脚本大多**没有扩展名**（ocs-btsrv、drblsrv、generate-pxe-menu …），
+# 逐个列扩展名会漏掉它们，脚本就会带着 CRLF 入库，在 Linux 上跑不起来。
+* text=auto
+#
+# 顶层仓库设了 core.autocrlf=false，所以入库是纯 LF 规范化，
+# 工作区保持各子仓库的原始字节。
+*.sh text
+*.php text
+*.py text
+*.pl text
+*.c text
+*.h text
+*.css text
+*.js text
+*.json text
+*.yml text
+*.yaml text
+*.md text
+*.txt text
+*.conf text
+*.cfg text
+*.ini text
+*.desktop text
+*.service text
+*.spec text
+
+# ---------------------------------------------------------------------------
+# 二进制文件
+# ---------------------------------------------------------------------------
+# text=auto 已经按内容判断了，但显式声明更保险：
+# 这些扩展名一定是二进制，text=auto 万一误判会损坏它们。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.exe binary
+*.deb binary
+*.bin binary
+*.gz binary
+*.bz2 binary
+*.xz binary
+*.iso binary
+*.img binary
+
+# 这些 LFS 资源在顶层集合仓库里作为普通二进制 Git 对象保存，
+# 以兼容不提供 Git LFS 的远端（例如当前 Gitee 仓库配置）。
+# 各子项目自己的 LFS 规则不变；只在顶层快照中覆盖。

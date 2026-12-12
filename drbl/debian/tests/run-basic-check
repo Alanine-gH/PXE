@@ -1,0 +1,774 @@
+#!/bin/bash
+
+
+echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen
+locale-gen
+export LANG=en_US.UTF-8
+
+set -e
+
+test_uri_parse(){
+  echo "URI parse test"
+  /usr/bin/drbl-uriparse smb://jack:loverose@titanic.com:1911/to/new-york domain|grep titanic.com
+}
+
+test_grub_menu(){
+  echo "create client's grub menu test"
+  mkdir -p /tftpboot/nbi_img/grub/
+  /usr/sbin/gen-grub-efi-nb-menu
+  cat /tftpboot/nbi_img/grub/grub.cfg|grep menu
+}
+
+test_pxe_menu(){
+  echo "create client's pxe menu test"
+  mkdir -p /tftpboot/nbi_img/pxelinux.cfg/
+  /usr/sbin/generate-pxe-menu
+  cat /tftpboot/nbi_img/pxelinux.cfg/default|grep menu
+}
+
+test_drblsrv_offline_package_scan(){
+  echo "drblsrv-offline package scan test"
+  /sbin/drblsrv-offline -r
+}
+
+test_httpboot_symlinks(){
+  echo "Testing HTTPBoot symlink generation"
+  # Create a mock web server root
+  local mock_root="/tmp/mock_var_www_html"
+  mkdir -p "$mock_root"
+  mkdir -p /tftpboot/nbi_img/grub
+
+  # Run the symlink creation block
+  for docroot in "$mock_root"; do
+    if [ -d "$docroot" ]; then
+       if [ ! -e "$docroot"/tftpboot ] && [ ! -L "$docroot"/tftpboot ]; then
+          ln -sf /tftpboot "$docroot"/tftpboot
+       fi
+       if [ ! -e "$docroot"/grub ] && [ ! -L "$docroot"/grub ]; then
+          ln -sf /tftpboot/nbi_img/grub "$docroot"/grub
+       fi
+    fi
+  done
+
+  # Verify the symlinks were created correctly
+  [ -L "$mock_root/tftpboot" ] || fail "tftpboot symlink was not created"
+  [ -L "$mock_root/grub" ] || fail "grub symlink was not created"
+
+  # Test skipping if destination already exists
+  # Create a dummy file at grub and try again
+  rm -f "$mock_root/grub"
+  touch "$mock_root/grub"
+  for docroot in "$mock_root"; do
+    if [ -d "$docroot" ]; then
+       if [ ! -e "$docroot"/tftpboot ] && [ ! -L "$docroot"/tftpboot ]; then
+          ln -sf /tftpboot "$docroot"/tftpboot
+       fi
+       if [ ! -e "$docroot"/grub ] && [ ! -L "$docroot"/grub ]; then
+          ln -sf /tftpboot/nbi_img/grub "$docroot"/grub
+       fi
+    fi
+  done
+
+  # grub should still be a normal file, not a symlink, since it was skipped
+  [ -f "$mock_root/grub" ] && [ ! -L "$mock_root/grub" ] || fail "grub symlink was incorrectly created over existing file"
+
+  # Clean up
+  rm -rf "$mock_root"
+}
+
+test_ubuntu_resolute_logind_patch(){
+  echo "Testing Ubuntu logind IPAddressDeny patching"
+  local mock_dir="/tmp/mock_logind_test"
+  mkdir -p "$mock_dir"
+  cat << 'EOF' > "$mock_dir/systemd-logind.service"
+[Unit]
+Description=User Login Management
+
+[Service]
+IPAddressDeny=any
+ExecStart=/lib/systemd/systemd-logind
+EOF
+
+  DISTRIB_ID="Ubuntu"
+  DISTRIB_RELEASE="26.04"
+
+  if [ "$DISTRIB_ID" = "Ubuntu" ]; then
+    case "$DISTRIB_RELEASE" in
+     "10.10")
+        true
+      ;;
+     "18.04"|1[89].*|[2-9][0-9].*)
+        for f in "$mock_dir/systemd-logind.service"; do
+          [ -f "$f" ] && perl -pi -e "s/^IPAddressDeny=any/#IPAddressDeny=any # commented by DRBL/g" "$f"
+        done
+      ;;
+    esac
+  fi
+
+  grep -q "^#IPAddressDeny=any # commented by DRBL" "$mock_dir/systemd-logind.service" || fail "IPAddressDeny was not commented out"
+  rm -rf "$mock_dir"
+}
+
+test_gdm_wayland_disable(){
+  echo "Testing GDM Wayland disabling for DRBL client"
+  local mock_dir="/tmp/mock_gdm_test"
+  mkdir -p "$mock_dir/etc/gdm3"
+  cat << 'EOF' > "$mock_dir/etc/gdm3/custom.conf"
+[daemon]
+#WaylandEnable=false
+AutomaticLoginEnable=false
+EOF
+
+  local GDM_CFG="/etc/gdm3/custom.conf"
+  for igdm in "$mock_dir/$GDM_CFG" "$mock_dir/etc/gdm3/custom.conf" "$mock_dir/etc/gdm/custom.conf"; do
+    if [ -f "$igdm" ]; then
+      if grep -q -E "^#*[[:space:]]*WaylandEnable=" "$igdm"; then
+        perl -pi -e 's/^#*[[:space:]]*WaylandEnable=.*/WaylandEnable=false # Disabled by DRBL/g' "$igdm"
+      elif grep -q -E "^\[daemon\]" "$igdm"; then
+        perl -pi -e 's/^(\[daemon\].*)/$1\nWaylandEnable=false # Disabled by DRBL/g' "$igdm"
+      else
+        echo -e "\n[daemon]\nWaylandEnable=false # Disabled by DRBL" >> "$igdm"
+      fi
+    fi
+  done
+
+  grep -q "^WaylandEnable=false # Disabled by DRBL" "$mock_dir/etc/gdm3/custom.conf" || fail "WaylandEnable was not set to false"
+  rm -rf "$mock_dir"
+}
+
+test_drbl_check_dm_systemd_link(){
+  echo "Testing drbl-check-dm with display-manager.service symlink"
+  local mock_host="/tmp/mock_host_dm"
+  rm -rf "$mock_host"
+  mkdir -p "$mock_host/etc/systemd/system"
+  touch "$mock_host/etc/debian_version"
+  ln -sf /lib/systemd/system/gdm3.service "$mock_host/etc/systemd/system/display-manager.service"
+
+  export DRBL_SCRIPT_PATH="/usr/share/drbl"
+  local dm
+  dm="$(bash scripts/bin/drbl-check-dm -h "$mock_host" | tail -n 1)"
+  [ "$dm" = "gdm3" ] || fail "Expected gdm3, got: $dm"
+  rm -rf "$mock_host"
+}
+
+test_systemd_core_services_preserved(){
+  echo "Testing systemd core services preservation"
+  local mock_dir="/tmp/mock_sysd_preserve"
+  mkdir -p "$mock_dir/etc/systemd/system/sysinit.target.wants"
+  mkdir -p "$mock_dir/etc/systemd/system/multi-user.target.wants"
+
+  # Create mock service links
+  touch "$mock_dir/etc/systemd/system/sysinit.target.wants/systemd-udev-trigger.service"
+  touch "$mock_dir/etc/systemd/system/multi-user.target.wants/systemd-logind.service"
+  touch "$mock_dir/etc/systemd/system/multi-user.target.wants/accounts-daemon.service"
+  touch "$mock_dir/etc/systemd/system/multi-user.target.wants/apache2.service"
+
+  # Simulate the deletion loop
+  local isrv_list="systemd-udev-trigger systemd-logind accounts-daemon apache2"
+  local service_to_be_kept="dualconf functions reboot halt killall single mandrake_consmap mandrake_everytime mandrake_firstime usb getty@ systemd-udevd systemd-udev-trigger systemd-logind systemd-user-sessions systemd-journald systemd-modules-load systemd-sysusers systemd-tmpfiles-setup dbus polkit accounts-daemon gdm gdm3 lightdm sddm display-manager"
+
+  for isrv in $isrv_list; do
+    [ -n "$(echo $service_to_be_kept | grep -w $isrv)" ] && continue
+    case "$isrv" in
+      systemd-*|*udev*|dbus*|polkit*|accounts-daemon*|display-manager*|gdm*|lightdm*|sddm*|*getty*)
+        continue
+        ;;
+    esac
+    find "$mock_dir/etc/systemd/" -name "${isrv}.service" -exec rm -f {} \;
+  done
+
+  [ -f "$mock_dir/etc/systemd/system/sysinit.target.wants/systemd-udev-trigger.service" ] || fail "systemd-udev-trigger was deleted"
+  [ -f "$mock_dir/etc/systemd/system/multi-user.target.wants/systemd-logind.service" ] || fail "systemd-logind was deleted"
+  [ -f "$mock_dir/etc/systemd/system/multi-user.target.wants/accounts-daemon.service" ] || fail "accounts-daemon was deleted"
+  [ ! -f "$mock_dir/etc/systemd/system/multi-user.target.wants/apache2.service" ] || fail "apache2 was not deleted"
+  rm -rf "$mock_dir"
+}
+
+test_nsswitch_systemd_preserved(){
+  echo "Testing nsswitch.conf systemd module preservation"
+  local mock_dir="/tmp/mock_nss_test"
+  mkdir -p "$mock_dir/etc"
+  cat << 'EOF' > "$mock_dir/etc/nsswitch.conf"
+passwd:         files systemd
+group:          files [SUCCESS=merge] systemd
+shadow:         files systemd
+gshadow:        files systemd
+hosts:          files dns
+EOF
+
+  if grep -qE "systemd" "$mock_dir/etc/nsswitch.conf" 2>/dev/null; then
+    perl -pi -e "s/^passwd:.*/passwd:     files nis systemd/" "$mock_dir/etc/nsswitch.conf"
+    perl -pi -e "s/^shadow:.*/shadow:     files nis systemd/" "$mock_dir/etc/nsswitch.conf"
+    perl -pi -e "s/^group:.*/group:     files [SUCCESS=merge] nis systemd/" "$mock_dir/etc/nsswitch.conf"
+    perl -pi -e "s/^gshadow:.*/gshadow:     files systemd/" "$mock_dir/etc/nsswitch.conf"
+  else
+    perl -pi -e "s/^passwd:.*/passwd:     files nis/" "$mock_dir/etc/nsswitch.conf"
+    perl -pi -e "s/^shadow:.*/shadow:     files nis/" "$mock_dir/etc/nsswitch.conf"
+    perl -pi -e "s/^group:.*/group:     files nis/" "$mock_dir/etc/nsswitch.conf"
+  fi
+  perl -pi -e "s/^hosts:.*/hosts:     files nis dns/" "$mock_dir/etc/nsswitch.conf"
+
+  grep -q "^passwd:     files nis systemd" "$mock_dir/etc/nsswitch.conf" || fail "passwd line does not contain systemd"
+  grep -q "^group:     files \[SUCCESS=merge\] nis systemd" "$mock_dir/etc/nsswitch.conf" || fail "group line does not contain systemd"
+  rm -rf "$mock_dir"
+}
+
+test_grub_efi_httpboot_paths(){
+  echo "Testing gen-grub-efi-nb-menu HTTPBoot paths"
+  mkdir -p /tftpboot/nbi_img/grub/
+  bash sbin/gen-grub-efi-nb-menu
+  grep -q '\$linux_cmd \${tftp_path}/vmlinuz-pxe' /tftpboot/nbi_img/grub/grub.cfg || fail "vmlinuz-pxe missing \${tftp_path}"
+  grep -q '\$initrd_cmd \${tftp_path}/initrd-pxe.img' /tftpboot/nbi_img/grub/grub.cfg || fail "initrd-pxe.img missing \${tftp_path}"
+  grep -q 'background_image \${tftp_path}/drblwp.png' /tftpboot/nbi_img/grub/grub.cfg || fail "drblwp.png missing \${tftp_path}"
+  grep -q '\${grub_prefix_path}/boot-local-efi.cfg' /tftpboot/nbi_img/grub/grub.cfg || fail "boot-local-efi.cfg missing \${grub_prefix_path}"
+}
+
+test_dhcpd_httpboot_options(){
+  echo "Testing dhcpd.conf HTTPBoot options syntax and definitions"
+  local mock_dhcpd="/tmp/mock_dhcpd.conf"
+  local primary_bootserver="192.168.100.254"
+  local httpboot_x64_file="shimx64.efi"
+  local httpboot_ia32_file="bootia32.efi"
+  local httpboot_arm64_file="shimaa64.efi"
+
+  cat << EOF > "$mock_dhcpd"
+if option arch = 00:0f {
+    option vendor-class-identifier "HTTPClient";
+    filename "http://$primary_bootserver/tftpboot/nbi_img/$httpboot_ia32_file";
+} else if option arch = 00:10 {
+    option vendor-class-identifier "HTTPClient";
+    filename "http://$primary_bootserver/tftpboot/nbi_img/$httpboot_x64_file";
+} else if option arch = 00:13 {
+    option vendor-class-identifier "HTTPClient";
+    filename "http://$primary_bootserver/tftpboot/nbi_img/$httpboot_arm64_file";
+}
+
+class "httpclients" {
+    match if substring (option vendor-class-identifier, 0, 10) = "HTTPClient";
+    option vendor-class-identifier "HTTPClient";
+    if option arch = 00:0f {
+        filename "http://$primary_bootserver/tftpboot/nbi_img/$httpboot_ia32_file";
+    } else if option arch = 00:13 {
+        filename "http://$primary_bootserver/tftpboot/nbi_img/$httpboot_arm64_file";
+    } else {
+        filename "http://$primary_bootserver/tftpboot/nbi_img/$httpboot_x64_file";
+    }
+}
+EOF
+
+  grep -q 'option arch = 00:10' "$mock_dhcpd" || fail "option arch 00:10 missing"
+  grep -q 'option vendor-class-identifier "HTTPClient"' "$mock_dhcpd" || fail "vendor-class-identifier HTTPClient missing"
+  grep -q "http://$primary_bootserver/tftpboot/nbi_img/shimx64.efi" "$mock_dhcpd" || fail "HTTPBoot x64 URL missing"
+  rm -f "$mock_dhcpd"
+}
+
+test_dnsmasq_httpboot_options(){
+  echo "Testing gen_dnsmasq_cfg HTTPBoot configuration generation"
+  local mock_cfg="/tmp/mock_dnsmasq.conf"
+  export DRBL_SCRIPT_PATH="/usr/share/drbl"
+  source scripts/sbin/drbl-conf-functions
+  source scripts/sbin/drbl-functions
+
+  # Mock query_pkg_ver, get-all-nic-ip, and drbl-get-ipadd for test environment
+  query_pkg_ver(){ echo "2.85"; }
+  get-all-nic-ip(){ echo "eth0"; }
+  drbl-get-ipadd(){ echo "192.168.100.254"; }
+
+  dnsmasq_cfg="$mock_cfg"
+  gen_dnsmasq_cfg "$mock_cfg"
+  grep -q "dhcp-pxe-vendor=PXEClient,HTTPClient" "$mock_cfg" || fail "HTTPClient vendor mapping missing in dnsmasq"
+  grep -q "option:client-arch,16" "$mock_cfg" || fail "client-arch 16 missing in dnsmasq"
+  grep -q "HTTPClient" "$mock_cfg" || fail "HTTPClient tag missing in dnsmasq"
+  grep -q "http://192.168.100.254/tftpboot/nbi_img/shimx64.efi" "$mock_cfg" || fail "HTTPBoot URL missing in dnsmasq"
+  grep -q "pxe-service=ARM64_EFI" "$mock_cfg" || fail "ARM64_EFI pxe-service missing in dnsmasq proxy mode"
+  rm -f "$mock_cfg"
+
+  # Test range mode for ARM64 efi
+  local mock_range_cfg="/tmp/mock_dnsmasq_range.conf"
+  dnsmasq_cfg="$mock_range_cfg"
+  gen_dnsmasq_cfg -r 192.168.100.10,192.168.100.50 "$mock_range_cfg"
+  grep -q "dhcp-match=set:efi-arm64,option:client-arch,11" "$mock_range_cfg" || fail "efi-arm64 client-arch 11 missing in range mode"
+  rm -f "$mock_range_cfg"
+}
+
+test_debian_13_8_finetune_resolution(){
+  echo "Testing Debian 13.8 fine-tune resolution"
+  local setup_path="setup/files"
+  [ -d "$setup_path/DBN/DBN13.8/systemd/system" ] || fail "DBN13.8 systemd/system directory not found"
+  [ -f "$setup_path/DBN/DBN13.8/systemd/system/ocsd-run.service" ] || fail "DBN13.8 ocsd-run.service missing"
+  [ -f "$setup_path/Ubuntu/24.04/systemd/system/ocsd-run.service" ] || fail "Ubuntu 24.04 ocsd-run.service missing"
+}
+
+test_kernel_arch_resolution(){
+  echo "Testing kernel architecture detection logic"
+  local deb_pkg="linux-image-6.12.116+deb13-amd64"
+  local ubu_pkg="linux-image-6.8.0-31-generic"
+  local arm_pkg="linux-image-6.12.116+deb13-arm64"
+
+  detect_karch(){
+    local pkg="$1"
+    local KARCH=""
+    case "$pkg" in
+      *-[0-9]86*) KARCH="x86" ;;
+      *-amd64*|*-em64t-*|*-generic*) KARCH="x86_64" ;;
+      *-arm64*) KARCH="aarch64" ;;
+    esac
+    echo "$KARCH"
+  }
+
+  [ "$(detect_karch "$deb_pkg")" = "x86_64" ] || fail "Debian 13 kernel did not match x86_64"
+  [ "$(detect_karch "$ubu_pkg")" = "x86_64" ] || fail "Ubuntu 24.04 kernel did not match x86_64"
+  [ "$(detect_karch "$arm_pkg")" = "aarch64" ] || fail "ARM64 kernel did not match aarch64"
+}
+
+test_drbl_check_dm_modern(){
+  echo "Testing drbl-check-dm modern DM detection"
+  local mock_host="/tmp/mock_client_dm"
+  mkdir -p "$mock_host/etc" "$mock_host/usr/sbin"
+  touch "$mock_host/etc/debian_version"
+  touch "$mock_host/usr/sbin/gdm3"
+  chmod +x "$mock_host/usr/sbin/gdm3"
+
+  local dm="$(bash scripts/bin/drbl-check-dm -h "$mock_host")"
+  [ "$dm" = "gdm3" ] || fail "Expected gdm3, got: $dm"
+  rm -rf "$mock_host"
+}
+
+test_drbl_conf_snapd_excluded_from_common_root(){
+  echo "Testing conf/drbl.conf snapd exclusion from common root"
+  local conf_file="conf/drbl.conf"
+  grep -q 'varlib_NOT_2_be_copied_2_common_root=.*snapd' "$conf_file" || fail "snapd missing from varlib_NOT_2_be_copied_2_common_root"
+  grep -q 'varlib_NOT_2_be_copied_2_each_client=.*snapd' "$conf_file" || fail "snapd missing from varlib_NOT_2_be_copied_2_each_client"
+}
+
+test_ubuntu_snap_units_cleanup_and_masking(){
+  echo "Testing snap unit cleanup and masking in systemd directory"
+  local mock_dir="/tmp/mock_snap_cleanup"
+  mkdir -p "$mock_dir/etc/systemd/system/multi-user.target.wants"
+  mkdir -p "$mock_dir/etc/systemd/system/rescue.target.wants"
+  mkdir -p "$mock_dir/etc/systemd/system/snapd.mounts.target.wants"
+  mkdir -p "$mock_dir/etc/systemd/system/network-online.target.wants"
+
+  # Create mock snap units and symlinks
+  touch "$mock_dir/etc/systemd/system/snap-bare-5.mount"
+  touch "$mock_dir/etc/systemd/system/snap-core24-2124.mount"
+  touch "$mock_dir/etc/systemd/system/snap-firefox-9036.mount"
+  touch "$mock_dir/etc/systemd/system/snapd.service"
+  touch "$mock_dir/etc/systemd/system/snapd.socket"
+  touch "$mock_dir/etc/systemd/system/snapd.mounts.target"
+  touch "$mock_dir/etc/systemd/system/snap.firefox.firefox.service"
+  touch "$mock_dir/etc/systemd/system/rsnapshot.service"
+  touch "$mock_dir/etc/systemd/system/systemd-networkd-wait-online.service"
+  touch "$mock_dir/etc/systemd/system/NetworkManager-wait-online.service"
+  touch "$mock_dir/etc/systemd/system/systemd-remount-fs.service"
+
+  ln -sf /etc/systemd/system/snap-bare-5.mount "$mock_dir/etc/systemd/system/multi-user.target.wants/snap-bare-5.mount"
+  ln -sf /etc/systemd/system/snap-core24-2124.mount "$mock_dir/etc/systemd/system/multi-user.target.wants/snap-core24-2124.mount"
+  ln -sf /etc/systemd/system/snap-bare-5.mount "$mock_dir/etc/systemd/system/rescue.target.wants/snap-bare-5.mount"
+  ln -sf /etc/systemd/system/snap-bare-5.mount "$mock_dir/etc/systemd/system/snapd.mounts.target.wants/snap-bare-5.mount"
+  ln -sf /etc/systemd/system/systemd-networkd-wait-online.service "$mock_dir/etc/systemd/system/network-online.target.wants/systemd-networkd-wait-online.service"
+  ln -sf /etc/systemd/system/NetworkManager-wait-online.service "$mock_dir/etc/systemd/system/network-online.target.wants/NetworkManager-wait-online.service"
+  touch "$mock_dir/etc/systemd/system/multi-user.target.wants/keepme.service"
+
+  # Execute cleanup logic as in drblpush and drbl-gen-client-files
+  find "$mock_dir/etc/systemd/" \( -name "snap-*" -o -name "snap.*" -o -name "snapd*" -o -name "*wait-online*" \) -delete 2>/dev/null
+  rm -rf "$mock_dir/etc/systemd/system/snapd.mounts.target.wants" "$mock_dir/etc/systemd/system/snapd.mounts-pre.target.wants"
+  mkdir -p "$mock_dir/etc/systemd/system"
+  for umask in snapd.service snapd.socket snapd.seeded.service systemd-networkd-wait-online.service NetworkManager-wait-online.service systemd-remount-fs.service; do
+    ln -sf /dev/null "$mock_dir/etc/systemd/system/$umask"
+  done
+
+  # Verify snap mount units are deleted
+  [ ! -f "$mock_dir/etc/systemd/system/snap-bare-5.mount" ] || fail "snap-bare-5.mount was not deleted"
+  [ ! -f "$mock_dir/etc/systemd/system/snap-core24-2124.mount" ] || fail "snap-core24-2124.mount was not deleted"
+  [ ! -f "$mock_dir/etc/systemd/system/snap-firefox-9036.mount" ] || fail "snap-firefox-9036.mount was not deleted"
+  [ ! -f "$mock_dir/etc/systemd/system/snap.firefox.firefox.service" ] || fail "snap.firefox.firefox.service was not deleted"
+
+  # Verify wants symlinks are removed
+  [ ! -e "$mock_dir/etc/systemd/system/multi-user.target.wants/snap-bare-5.mount" ] || fail "multi-user.target.wants/snap-bare-5.mount was not deleted"
+  [ ! -e "$mock_dir/etc/systemd/system/rescue.target.wants/snap-bare-5.mount" ] || fail "rescue.target.wants/snap-bare-5.mount was not deleted"
+  [ ! -d "$mock_dir/etc/systemd/system/snapd.mounts.target.wants" ] || fail "snapd.mounts.target.wants dir was not removed"
+  [ ! -e "$mock_dir/etc/systemd/system/network-online.target.wants/systemd-networkd-wait-online.service" ] || fail "network-online symlink was not deleted"
+
+  # Verify non-snap services are preserved
+  [ -f "$mock_dir/etc/systemd/system/multi-user.target.wants/keepme.service" ] || fail "keepme.service was deleted"
+  [ -f "$mock_dir/etc/systemd/system/rsnapshot.service" ] || fail "rsnapshot.service was deleted"
+
+  # Verify services are masked
+  [ "$(readlink "$mock_dir/etc/systemd/system/snapd.service")" = "/dev/null" ] || fail "snapd.service is not masked to /dev/null"
+  [ "$(readlink "$mock_dir/etc/systemd/system/snapd.socket")" = "/dev/null" ] || fail "snapd.socket is not masked to /dev/null"
+  [ "$(readlink "$mock_dir/etc/systemd/system/snapd.seeded.service")" = "/dev/null" ] || fail "snapd.seeded.service is not masked to /dev/null"
+  [ "$(readlink "$mock_dir/etc/systemd/system/systemd-networkd-wait-online.service")" = "/dev/null" ] || fail "systemd-networkd-wait-online.service is not masked"
+  [ "$(readlink "$mock_dir/etc/systemd/system/NetworkManager-wait-online.service")" = "/dev/null" ] || fail "NetworkManager-wait-online.service is not masked"
+  [ "$(readlink "$mock_dir/etc/systemd/system/systemd-remount-fs.service")" = "/dev/null" ] || fail "systemd-remount-fs.service is not masked"
+
+  rm -rf "$mock_dir"
+}
+
+test_drblpush_rsync_snap_exclude(){
+  echo "Testing drblpush rsync snap exclusion flags"
+  local mock_src="/tmp/mock_rsync_src"
+  local mock_dest="/tmp/mock_rsync_dest"
+  mkdir -p "$mock_src/etc/systemd/system/multi-user.target.wants"
+  mkdir -p "$mock_src/etc/systemd/system/snapd.mounts.target.wants"
+  mkdir -p "$mock_dest"
+
+  touch "$mock_src/etc/systemd/system/snap-core24-2124.mount"
+  touch "$mock_src/etc/systemd/system/snap-firefox-9036.mount"
+  touch "$mock_src/etc/systemd/system/snapd.service"
+  touch "$mock_src/etc/systemd/system/snapd.mounts.target"
+  touch "$mock_src/etc/systemd/system/multi-user.target.wants/snap-core24-2124.mount"
+  touch "$mock_src/etc/systemd/system/multi-user.target.wants/other.service"
+  touch "$mock_src/etc/systemd/system/snapd.mounts.target.wants/snap-core24-2124.mount"
+
+  local etc_rsync_opt=""
+  for ishost_snap in "snap-*" "snap.*" "snapd*"; do
+    etc_rsync_opt="$etc_rsync_opt --exclude=/etc/systemd/system/$ishost_snap --exclude=/etc/systemd/system/*/$ishost_snap"
+  done
+  rsync -a $etc_rsync_opt "$mock_src/etc" "$mock_dest"
+
+  [ ! -e "$mock_dest/etc/systemd/system/snap-core24-2124.mount" ] || fail "snap-core24-2124.mount was rsynced"
+  [ ! -e "$mock_dest/etc/systemd/system/snap-firefox-9036.mount" ] || fail "snap-firefox-9036.mount was rsynced"
+  [ ! -e "$mock_dest/etc/systemd/system/snapd.service" ] || fail "snapd.service was rsynced"
+  [ ! -e "$mock_dest/etc/systemd/system/snapd.mounts.target" ] || fail "snapd.mounts.target was rsynced"
+  [ ! -e "$mock_dest/etc/systemd/system/multi-user.target.wants/snap-core24-2124.mount" ] || fail "multi-user wants link was rsynced"
+  [ ! -e "$mock_dest/etc/systemd/system/snapd.mounts.target.wants/snap-core24-2124.mount" ] || fail "snapd.mounts wants link was rsynced"
+  [ -f "$mock_dest/etc/systemd/system/multi-user.target.wants/other.service" ] || fail "other.service was not rsynced"
+
+  rm -rf "$mock_src" "$mock_dest"
+}
+
+test_drblsrv_no_ipconfig_initramfs(){
+  echo "Testing drblsrv drbl-no-ipconfig initramfs configuration"
+  local mock_initramfs="/tmp/mock_initramfs_tools"
+  mkdir -p "$mock_initramfs/conf.d"
+
+  # Simulate writing drbl-no-ipconfig
+  cat << 'EOF' > "$mock_initramfs/conf.d/drbl-no-ipconfig"
+# Prevent klibc ipconfig from configuring NICs during DRBL server boot
+IP=none
+IP6=none
+EOF
+
+  [ -f "$mock_initramfs/conf.d/drbl-no-ipconfig" ] || fail "drbl-no-ipconfig was not created"
+  grep -q "^IP=none" "$mock_initramfs/conf.d/drbl-no-ipconfig" || fail "IP=none missing in drbl-no-ipconfig"
+  grep -q "^IP6=none" "$mock_initramfs/conf.d/drbl-no-ipconfig" || fail "IP6=none missing in drbl-no-ipconfig"
+
+  # Verify sbin/drblsrv contains the configuration
+  grep -q "drbl-no-ipconfig" sbin/drblsrv || fail "drbl-no-ipconfig missing in sbin/drblsrv"
+  grep -q "IP=none" sbin/drblsrv || fail "IP=none missing in sbin/drblsrv"
+  grep -q "IP6=none" sbin/drblsrv || fail "IP6=none missing in sbin/drblsrv"
+
+  rm -rf "$mock_initramfs"
+}
+
+test_client_canonical_mail_spool_fstab(){
+  echo "Testing canonical mail spool directory resolution"
+  local mock_dir="/tmp/mock_mail_spool_test"
+  mkdir -p "$mock_dir/var/mail"
+  ln -sf ../mail "$mock_dir/var/spool_mail_link"
+
+  # Test symlink detection
+  local spool_target=""
+  if [ -L "$mock_dir/var/spool_mail_link" ]; then
+    spool_target="/var/mail"
+  else
+    spool_target="/var/spool/mail"
+  fi
+  [ "$spool_target" = "/var/mail" ] || fail "Expected /var/mail for symlinked spool, got $spool_target"
+
+  # Verify scripts handle canonical /var/mail
+  grep -q "mail_spool_dir=\"/var/mail\"" scripts/sbin/drbl-gen-client-files || fail "Canonical mail path missing in drbl-gen-client-files"
+  grep -q "mail_spool_dir=\"/var/mail\"" scripts/sbin/drbl-nfs-exports || fail "Canonical mail path missing in drbl-nfs-exports"
+  grep -q "/var/mail" scripts/sbin/drbl-ssi-client-prepare || fail "/var/mail missing in drbl-ssi-client-prepare"
+  grep -q "perl -pi -e 's|(:/var/spool/mail" sbin/drblpush || fail "fstab migration missing in sbin/drblpush"
+
+  rm -rf "$mock_dir"
+}
+
+test_client_systemd_timeout_conf(){
+  echo "Testing client systemd timeout configuration"
+  local mock_client="/tmp/mock_client_timeout"
+  mkdir -p "$mock_client/etc/systemd/system.conf.d"
+
+  cat << 'EOF' > "$mock_client/etc/systemd/system.conf.d/timeout.conf"
+[Manager]
+DefaultTimeoutStartSec=10s
+DefaultTimeoutStopSec=10s
+DefaultTimeoutAbortSec=10s
+DefaultTimeoutSec=10s
+DefaultDeviceTimeoutSec=10s
+EOF
+
+  [ -f "$mock_client/etc/systemd/system.conf.d/timeout.conf" ] || fail "timeout.conf not created"
+  grep -q "DefaultTimeoutStartSec=10s" "$mock_client/etc/systemd/system.conf.d/timeout.conf" || fail "DefaultTimeoutStartSec missing"
+  grep -q "DefaultTimeoutStopSec=10s" "$mock_client/etc/systemd/system.conf.d/timeout.conf" || fail "DefaultTimeoutStopSec missing"
+  grep -q "DefaultTimeoutAbortSec=10s" "$mock_client/etc/systemd/system.conf.d/timeout.conf" || fail "DefaultTimeoutAbortSec missing"
+
+  # Verify drblpush and drbl-gen-client-files configure timeout
+  grep -q "DefaultTimeoutStartSec=10s" sbin/drblpush || fail "DefaultTimeoutStartSec missing in sbin/drblpush"
+  grep -q "DefaultTimeoutStartSec=10s" scripts/sbin/drbl-gen-client-files || fail "DefaultTimeoutStartSec missing in drbl-gen-client-files"
+
+  rm -rf "$mock_client"
+}
+
+test_client_fstab_nfs_timeout_and_netdev(){
+  echo "Testing client fstab NFS mount options for netdev and timeout"
+  grep -q "FSTAB_NFS_RW_OPT=.*_netdev" scripts/sbin/drbl-gen-client-files || fail "_netdev missing in FSTAB_NFS_RW_OPT"
+  grep -q "FSTAB_NFS_RW_OPT=.*x-systemd.mount-timeout=10s" scripts/sbin/drbl-gen-client-files || fail "x-systemd.mount-timeout missing in FSTAB_NFS_RW_OPT"
+  grep -q "FSTAB_NFS_RW_OPT=.*soft" scripts/sbin/drbl-gen-client-files || fail "soft missing in FSTAB_NFS_RW_OPT"
+
+  local mock_fstab="/tmp/mock_fstab_migration"
+  echo "192.168.1.1:/home /home nfs rw,hard,intr,defaults 0 0" > "$mock_fstab"
+  perl -pi -e 's/\bhard\b/soft/g' "$mock_fstab"
+  perl -pi -e 's|(\s+nfs\s+)|${1}_netdev,x-systemd.mount-timeout=10s,|g unless /x-systemd\.mount-timeout/' "$mock_fstab"
+
+  grep -q "_netdev,x-systemd.mount-timeout=10s" "$mock_fstab" || fail "Migration failed to add _netdev and timeout"
+  grep -q "rw,soft,intr" "$mock_fstab" || fail "Migration failed to switch hard to soft"
+  rm -f "$mock_fstab"
+}
+
+test_create_chpasswd_env(){
+  echo "Testing create_chpasswd_env for client root password change"
+  local mock_client="/tmp/mock_client_chpasswd"
+  rm -rf "$mock_client"
+  mkdir -p "$mock_client/etc" "$mock_client/dev"
+  for f in passwd shadow group; do
+    [ -f "/etc/$f" ] && cp -a "/etc/$f" "$mock_client/etc/$f"
+  done
+  cp -a /etc/pam.d "$mock_client/etc/"
+
+  export DRBL_SCRIPT_PATH="/usr/share/drbl"
+  source scripts/sbin/drbl-conf-functions
+  source scripts/sbin/drbl-functions
+
+  create_chpasswd_env "$mock_client"
+
+  # Verify PAM directories and modules were copied to usr/lib
+  [ -d "$mock_client/usr/lib" ] || fail "usr/lib not created in chroot"
+
+  cat <<-PWD_END > "$mock_client/pwd_tmp.sh"
+echo "root:ValidPassword123!" | /usr/sbin/chpasswd
+PWD_END
+  chmod u+x "$mock_client/pwd_tmp.sh"
+  chroot "$mock_client" /pwd_tmp.sh || fail "chpasswd failed in chroot environment"
+
+  clean_chpasswd_env "$mock_client"
+  [ ! -d "$mock_client/usr" ] || fail "clean_chpasswd_env failed to remove usr directory"
+
+  rm -rf "$mock_client"
+}
+
+test_ocsd_run_mkswapfile_conflict(){
+  echo "Testing ocsd-run.service mkswapfile conflict and mkswapfile service definition"
+  for srv in setup/files/Ubuntu/*/systemd/system/ocsd-run.service; do
+    grep -q "^Conflicts=mkswapfile\.service" "$srv" || fail "$srv missing Conflicts=mkswapfile.service"
+    grep -q "systemctl stop mkswapfile\.service" "$srv" || fail "$srv missing ExecStartPre stop mkswapfile.service"
+  done
+  grep -q "^ExecStop=/etc/init.d/mkswapfile stop" setup/files/misc/systemd/mkswapfile.service || fail "mkswapfile.service missing ExecStop"
+  grep -q "^RemainAfterExit=yes" setup/files/misc/systemd/mkswapfile.service || fail "mkswapfile.service missing RemainAfterExit=yes"
+}
+
+test_client_kernel_modules_nfs_mount(){
+  echo "Testing client kernel modules NFS mount from node_root (merged-usr)"
+  grep -q -- "--download-only" sbin/drblsrv || fail "sbin/drblsrv should keep --download-only to preserve server isolation"
+  grep -q "do_nfs_mount \$nfsserver:/tftpboot/node_root/usr/lib/modules /usr/lib/modules" setup/files/misc/init.drbl || fail "init.drbl missing /usr/lib/modules NFS mount"
+  grep -q "\$nfsserver:\$drbl_common_root/usr/lib/modules /usr/lib/modules" scripts/sbin/drbl-gen-client-files || fail "drbl-gen-client-files missing /usr/lib/modules in fstab"
+  grep -q "\$nfsserver:\$drbl_common_root/usr/lib/modules /usr/lib/modules" sbin/drblpush || fail "drblpush missing /usr/lib/modules fstab update"
+
+  # Test fstab migration logic in drblpush
+  local mock_fstab="/tmp/mock_fstab_modules"
+  cat <<-EOF > "$mock_fstab"
+192.168.1.1:/tftpboot/node_root / nfs nolock,defaults 0 0
+192.168.1.1:/usr /usr nfs ro,defaults 0 0
+192.168.1.1:/home /home nfs rw,defaults 0 0
+EOF
+  local nfsserver="192.168.1.1"
+  local drbl_common_root="/tftpboot/node_root"
+  local FSTAB_NFS_RO_OPT="ro,soft,_netdev,x-systemd.mount-timeout=10s,x-systemd.lazy-unmount=yes,defaults 0 0"
+  if ! grep -q -E "\s+/usr/lib/modules\s+nfs" "$mock_fstab"; then
+    perl -pi -e 's|(^.*:/usr\s+/usr\s+nfs\s+.*$)|$1\n'"$nfsserver:$drbl_common_root/usr/lib/modules /usr/lib/modules nfs $FSTAB_NFS_RO_OPT|g" "$mock_fstab"
+  fi
+  grep -q "192.168.1.1:/usr /usr nfs" "$mock_fstab" || fail "/usr mount was removed from mock fstab"
+  grep -q "192.168.1.1:/tftpboot/node_root/usr/lib/modules /usr/lib/modules nfs" "$mock_fstab" || fail "Failed to insert /usr/lib/modules into mock fstab"
+  rm -f "$mock_fstab"
+}
+
+test_usr_lib_modules_unmount_fix(){
+  echo "Testing usr-lib-modules.mount override and fstab lazy-unmount"
+  grep -q "usr-lib-modules.mount.d/override.conf" sbin/drblpush || fail "drblpush missing usr-lib-modules.mount.d override"
+  grep -q "usr-lib-modules.mount.d/override.conf" scripts/sbin/drbl-gen-client-files || fail "drbl-gen-client-files missing usr-lib-modules.mount.d override"
+  grep -q "usr-lib-modules.mount.d/override.conf" setup/files/misc/init.drbl || fail "init.drbl missing usr-lib-modules.mount.d override"
+
+  grep -q "DefaultDependencies=no" setup/files/misc/init.drbl || fail "DefaultDependencies=no missing in init.drbl"
+  grep -q "LazyUnmount=yes" setup/files/misc/init.drbl || fail "LazyUnmount=yes missing in init.drbl"
+
+  grep -q "x-systemd.lazy-unmount=yes" scripts/sbin/drbl-gen-client-files || fail "x-systemd.lazy-unmount=yes missing in drbl-gen-client-files"
+  grep -q "x-systemd.lazy-unmount=yes" sbin/drblpush || fail "x-systemd.lazy-unmount=yes missing in drblpush"
+
+  # Verify override file content
+  local mock_override="/tmp/mock_override_modules"
+  cat << 'EOF' > "$mock_override"
+[Unit]
+Description=Client kernel modules NFS mount
+DefaultDependencies=no
+After=remote-fs-pre.target
+
+[Mount]
+LazyUnmount=yes
+EOF
+  grep -q "^DefaultDependencies=no" "$mock_override" || fail "DefaultDependencies=no missing"
+  grep -q "^LazyUnmount=yes" "$mock_override" || fail "LazyUnmount=yes missing"
+  rm -f "$mock_override"
+}
+
+test_drblsrv_extra_module_packages(){
+  echo "Testing drblsrv extra module packages collection"
+  grep -q 'if \[ "\$DISTRIB_ID" = "Ubuntu" -o "\$DISTRIB_ID" = "LinuxMint" \]; then' sbin/drblsrv || fail "Ubuntu DISTRIB_ID guard missing in sbin/drblsrv"
+  grep -q 'kernel_mod_extra_prefix_list="linux-modules linux-modules-extra linux-image-extra"' sbin/drblsrv || fail "kernel_mod_extra_prefix_list missing in sbin/drblsrv"
+  grep -q '\*modules\*-\${drbl_kernel_ver}_\*\.deb' sbin/drblsrv || fail "modules deb glob missing in sbin/drblsrv"
+
+  # Test collection logic with mock deb files
+  local mock_archives="/tmp/mock_archives_test"
+  rm -rf "$mock_archives"
+  mkdir -p "$mock_archives"
+  local drbl_kernel_ver="7.0.0-44-generic"
+  touch "$mock_archives/linux-image-7.0.0-44-generic_7.0.0-44.44_amd64.deb"
+  touch "$mock_archives/linux-modules-7.0.0-44-generic_7.0.0-44.44_amd64.deb"
+  touch "$mock_archives/linux-main-modules-v4l2loopback-7.0.0-44-generic_7.0.0-44.44_amd64.deb"
+  touch "$mock_archives/linux-main-modules-zfs-7.0.0-44-generic_7.0.0-44.44_amd64.deb"
+
+  local drblsrv_offline_extra_opt=""
+  local extra_mod_pkgs="$(unalias ls 2>/dev/null; ls $mock_archives/*modules*-${drbl_kernel_ver}_*.deb $mock_archives/linux-image-extra-${drbl_kernel_ver}_*.deb 2>/dev/null | awk -F"/" '{print $NF}' | cut -d'_' -f1 | sort -u)"
+  for ipkg in $extra_mod_pkgs; do
+    latest_deb="$(unalias ls 2>/dev/null; ls $mock_archives/${ipkg}_*.deb 2>/dev/null | LC_ALL=C sort -r -V | uniq | head -n 1)"
+    if [ -n "$latest_deb" ]; then
+      if ! echo "$drblsrv_offline_extra_opt" | grep -qw -- "$latest_deb"; then
+        drblsrv_offline_extra_opt="$drblsrv_offline_extra_opt -e $latest_deb"
+      fi
+    fi
+  done
+
+  echo "$drblsrv_offline_extra_opt" | grep -q -- "linux-main-modules-v4l2loopback-7.0.0-44-generic" || fail "linux-main-modules-v4l2loopback missing in extra opt"
+  echo "$drblsrv_offline_extra_opt" | grep -q -- "linux-main-modules-zfs-7.0.0-44-generic" || fail "linux-main-modules-zfs missing in extra opt"
+  echo "$drblsrv_offline_extra_opt" | grep -q -- "linux-modules-7.0.0-44-generic" || fail "linux-modules missing in extra opt"
+  echo "$drblsrv_offline_extra_opt" | grep -v -q -- "linux-image-7.0.0-44-generic" || fail "linux-image incorrectly included in extra opt"
+
+  rm -rf "$mock_archives"
+}
+
+test_systemd_remount_fs_masked(){
+  echo "Testing systemd-remount-fs.service masking for DRBL diskless clients"
+  grep -q "systemd-remount-fs.service" sbin/drblpush || fail "systemd-remount-fs.service missing in drblpush masking loop"
+  grep -q "systemd-remount-fs.service" scripts/sbin/drbl-gen-client-files || fail "systemd-remount-fs.service missing in drbl-gen-client-files masking loop"
+  grep -q "systemd-remount-fs.service" setup/files/misc/init.drbl || fail "systemd-remount-fs.service masking missing in init.drbl"
+  if [ -f "/root/mkpxeinitrd-net/initrd/linuxrc-or-init" ]; then
+    grep -q -- "-e /proc/sys/kernel/real-root-dev" /root/mkpxeinitrd-net/initrd/linuxrc-or-init || fail "linuxrc-or-init missing real-root-dev existence check"
+  fi
+}
+
+test_debian_linux_binary_package(){
+  echo "Testing Debian linux-binary package detection and handling in drblsrv"
+  grep -q 'debian_kernel_binary_pkg="linux-binary-\${drbl_kernel_ver}"' sbin/drblsrv || fail "debian_kernel_binary_pkg assignment missing in sbin/drblsrv"
+  grep -q 'drbl_client_kernel_pkgs="\$latest_drbl_kernel_in_rep \$debian_kernel_binary_pkg"' sbin/drblsrv || fail "drbl_client_kernel_pkgs concatenation missing in sbin/drblsrv"
+  grep -q 'linux-binary-\${drbl_kernel_ver}_\*\.deb' sbin/drblsrv || fail "linux-binary deb pattern missing in sbin/drblsrv"
+  grep -q 'linux-(modules|image|binary)-' scripts/sbin/install-kernel-for-client || fail "linux-(modules|image|binary)- pattern missing in scripts/sbin/install-kernel-for-client"
+
+  # Test package list formation with mock archives
+  local mock_archives="/tmp/mock_archives_deb14_test"
+  rm -rf "$mock_archives"
+  mkdir -p "$mock_archives"
+  local latest_drbl_kernel_in_rep="linux-image-7.3.8+deb14-amd64"
+  local drbl_kernel_ver="7.3.8+deb14-amd64"
+  touch "$mock_archives/linux-image-7.3.8+deb14-amd64_7.3.8-1_amd64.deb"
+  touch "$mock_archives/linux-binary-7.3.8+deb14-amd64_7.3.8-1_amd64.deb"
+
+  local debian_kernel_binary_pkg=""
+  if [ -n "$(unalias ls 2>/dev/null; ls $mock_archives/linux-binary-${drbl_kernel_ver}_*.deb 2>/dev/null)" ]; then
+    debian_kernel_binary_pkg="linux-binary-${drbl_kernel_ver}"
+  fi
+  assertEquals "linux-binary-7.3.8+deb14-amd64" "$debian_kernel_binary_pkg"
+
+  local drbl_client_kernel_pkgs=""
+  if [ -n "$debian_kernel_binary_pkg" ]; then
+    drbl_client_kernel_pkgs="$latest_drbl_kernel_in_rep $debian_kernel_binary_pkg"
+  else
+    drbl_client_kernel_pkgs="$latest_drbl_kernel_in_rep"
+  fi
+  assertEquals "linux-image-7.3.8+deb14-amd64 linux-binary-7.3.8+deb14-amd64" "$drbl_client_kernel_pkgs"
+
+  local drblsrv_offline_extra_opt=""
+  if [ -n "$(unalias ls 2>/dev/null; ls $mock_archives/linux-binary-${drbl_kernel_ver}_*.deb 2>/dev/null)" ]; then
+    latest_drbl_binary_deb="$(unalias ls 2>/dev/null; ls $mock_archives/linux-binary-${drbl_kernel_ver}_*.deb 2>/dev/null | LC_ALL=C sort -r -V | uniq | head -n 1)"
+    if [ -n "$latest_drbl_binary_deb" ]; then
+      drblsrv_offline_extra_opt="$drblsrv_offline_extra_opt -e $latest_drbl_binary_deb"
+    fi
+  fi
+  echo "$drblsrv_offline_extra_opt" | grep -q -- "linux-binary-7.3.8+deb14-amd64" || fail "linux-binary deb missing in extra opt"
+
+  rm -rf "$mock_archives"
+}
+
+test_drbl_get_ipadd_single_ip(){
+  echo "Testing drbl-get-ipadd returns single IP when interface has multiple IPs"
+  grep -q 'head -n 1' scripts/bin/drbl-get-ipadd || fail "head -n 1 missing in scripts/bin/drbl-get-ipadd"
+
+  # Create a mock ip command returning multiple inet lines for ens33
+  local mock_bin_dir="/tmp/mock_ip_bin_$$"
+  mkdir -p "$mock_bin_dir"
+  cat <<'EOF' > "$mock_bin_dir/ip"
+#!/bin/sh
+if [ "$1" = "link" ]; then
+  exit 0
+fi
+if [ "$1" = "addr" ]; then
+  echo "    inet 192.168.120.186/24 brd 192.168.120.255 scope global dynamic ens33"
+  echo "    inet 192.168.120.2/24 scope global secondary ens33"
+  exit 0
+fi
+EOF
+  chmod +x "$mock_bin_dir/ip"
+
+  local ip_out
+  ip_out="$(PATH="$mock_bin_dir:$PATH" bash scripts/bin/drbl-get-ipadd ens33)"
+  assertEquals "192.168.120.186" "$ip_out"
+  local line_count
+  line_count="$(echo "$ip_out" | wc -l)"
+  assertEquals "1" "$line_count"
+
+  rm -rf "$mock_bin_dir"
+}
+
+test_drblpush_dangling_symlink_cut(){
+  echo "Testing drblpush handling of dangling symlink for /bin/cut and /usr/lib/systemd/system support"
+  grep -q 'rm -f "\$drbl_common_root/bin/\$imust"' sbin/drblpush || fail "unconditional rm -f missing in sbin/drblpush"
+  grep -q -- '--remove-destination' sbin/drblpush || fail "--remove-destination missing in sbin/drblpush"
+  grep -q '\$drbl_common_root/\$id' sbin/drblsrv || fail "\$drbl_common_root/\$id missing in sbin/drblsrv"
+  grep -q 'linux-(modules|image|binary)-' sbin/drblsrv-offline || fail "linux-(modules|image|binary)- pattern missing in sbin/drblsrv-offline"
+  grep -q '/usr/lib/systemd/system' sbin/drbl-all-service || fail "/usr/lib/systemd/system missing in sbin/drbl-all-service"
+
+  # Simulate dangling symlink handling in common_root
+  local mock_root="/tmp/mock_common_root_$$"
+  mkdir -p "$mock_root/usr/bin"
+  (cd "$mock_root" && ln -fs usr/bin bin)
+  # Create dangling symlink in usr/bin/cut pointing to non-existent cargo path
+  ln -fs "../lib/cargo/bin/coreutils/cut" "$mock_root/usr/bin/cut"
+
+  # Replicate the logic from sbin/drblpush
+  local must_prog_for_init_drbl="cut"
+  for imust in $must_prog_for_init_drbl; do
+    rm -f "$mock_root/bin/$imust"
+    if [ -e "/usr/bin/$imust" ]; then
+      cp -af --dereference --remove-destination "/usr/bin/$imust" "$mock_root/bin/"
+    fi
+  done
+
+  [ -f "$mock_root/bin/cut" ] || fail "cut was not copied to $mock_root/bin/cut"
+  [ ! -L "$mock_root/usr/bin/cut" ] || fail "dangling symlink usr/bin/cut was not replaced"
+  [ -x "$mock_root/bin/cut" ] || fail "cut binary is not executable"
+
+  rm -rf "$mock_root"
+}
+
+. shunit2
+

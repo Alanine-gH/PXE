@@ -1,0 +1,29 @@
+# Artem <KovalevArtem.ru@gmail.com>, 2021.
+# Bolle Barnewitz <detlef@sol.dk>, 2021.
+# Henrik Simonsen <cybermaze@gmail.com>, 2026.
+msgid ""
+msgstr ""
+"PO-Revision-Date: 2026-05-20 09:11+0000\n"
+"Last-Translator: Henrik Simonsen <cybermaze@gmail.com>\n"
+"Language-Team: Danish <https://hosted.weblate.org/projects/rescuezilla/"
+"graphical-shutdown/da/>\n"
+"Language: da\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=n != 1;\n"
+"X-Generator: Weblate 2026.6.dev0\n"
+
+msgid "End Session"
+msgstr "Afslut sessionen"
+
+msgid "Cancel"
+msgstr "Annullér"
+
+msgid "Shutdown"
+msgstr "Luk computeren"
+
+msgid "Reboot"
+msgstr "Genstart"
+
+msgid "Choose action."
+msgstr "Vælg en handling."
