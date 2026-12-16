@@ -37,11 +37,11 @@ sudo apt install -y gcc binutils make liblzma-dev libz-dev python3 perl
 sudo dnf install -y gcc binutils make xz-devel zlib-devel python3 perl
 ```
 
-### 1.2 容器构建（推荐，避免污染宿主机）
+### 1.2 容器构建（推荐，校园网直接从国内 Gitee 拉取本仓库已修复版源码）
 
 ```bash
-git clone https://github.com/ipxe/ipxe.git
-cd ipxe
+git clone https://gitee.com/AlanineKong/pxe.git
+cd pxe/ipxe
 
 docker run --rm -it --platform=linux/amd64 \
   -v "$(pwd)":/ipxe \
@@ -167,7 +167,9 @@ make bin/ipxe.lkrn EMBED=/tmp/menu.ipxe
 
 ## 4. netboot.xyz（"iPXE 文件管理器"的代表实现）
 
-若你想要一个**带 Web 管理面板**的 iPXE 菜单服务，代表项目是 [netboot.xyz](https://github.com/netbootxyz/netboot.xyz)。
+若你想要一个**带 Web 管理面板**的 iPXE 菜单服务，代表项目是 netboot.xyz。
+
+> **校园网免连 GitHub**：本仓库已将 `netboot.xyz` 官方最新编译好的常用引导固件（`netboot.xyz.efi`、`netboot.xyz-snp.efi`、`netboot.xyz-snponly.efi`、`netboot.xyz.kpxe`、`menus.tar.gz`、`autoexec.ipxe`）预下载到了 [`../../../offline-assets/tools/netboot.xyz/`](../../../offline-assets/tools/netboot.xyz/)，直接拷入 TFTP 目录即可使用，无需连接 GitHub 构建！
 
 ### 4.1 Docker 自建
 

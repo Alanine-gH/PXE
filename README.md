@@ -2,8 +2,11 @@
 
 面向 **Windows 10 机房**的开源 PXE 批量部署工具选型分析、中文文档与源码缺陷修复。
 
-本仓库收录 5 个上游开源 PXE 项目的源码快照，附带本次审计发现的 **37 个真实缺陷**的修复补丁，
-以及全套中文说明与一键部署文档。
+本仓库收录 5 个上游开源 PXE 项目的源码快照，附带本次审计发现的 **37 个真实缺陷**的修复补丁、**校园网免连 GitHub 完整离线资源包（[`offline-assets/`](offline-assets/README.md)）**，
+以及全套中文说明与从开机讲起的保姆级部署文档。
+
+* **国内 Gitee 镜像（校园网推荐直连）**：`https://gitee.com/AlanineKong/pxe.git`
+* **GitHub 同步仓库**：`https://github.com/Alanine-gH/PXE.git`
 
 ---
 
@@ -115,6 +118,8 @@ iPXE 按字节算成 `8 + len`。另外选项扫描越过本头末尾 2 字节�
 
 | 文档 | 内容 |
 |---|---|
+| **[`从零开始部署教程-从开机讲起.md`](从零开始部署教程-从开机讲起.md)** | **★ 零基础保姆级全中文实操教程：从插U盘/按开机键、BIOS设置、逐屏中文菜单对照，到母盘封装、驱动自动注入与 400 台群发** |
+| **[`offline-assets/README.md`](offline-assets/README.md)** | **★ 校园网免连 GitHub 离线预下载资源包说明（241 MB 全套 FOG 内核/iPXE/插件/客户端 + Rufus 写盘工具，安装自动识别）** |
 | [`pxe-deployment-comparison.md`](pxe-deployment-comparison.md) | 选型主文档：横向对比、推荐结论、场景映射、审计结论摘要 |
 | [`docs/agents_index.md`](docs/agents_index.md) | 文档索引：需求背景、实施路线（阶段 0~5）、关键风险清单 |
 | [`docs/bugfixes.md`](docs/bugfixes.md) | 37 个缺陷的完整记录：证据、影响、修复方式 |
@@ -197,7 +202,9 @@ iPXE 按字节算成 `8 + len`。另外选项扫描越过本头末尾 2 字节�
 ```
 PXE/
 ├── README.md                          # 本文件
+├── 从零开始部署教程-从开机讲起.md      # 零基础手把手中文部署主教程
 ├── pxe-deployment-comparison.md       # 选型主文档
+├── offline-assets/                    # 预下载的全部 GitHub 依赖包与工具（免连 GitHub）
 ├── .gitignore
 ├── docs/                              # 缺陷修复记录 / 审计方法 / 文档索引
 ├── clonezilla/    drbl/    fogproject/    ipxe/    rescuezilla/

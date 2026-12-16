@@ -37,22 +37,29 @@ Rescuezilla 是**单机 U 盘工具**，没有服务端要部署。三种形态�
 |---|---|---|
 | **U 盘（ISO 直写）** | 现场救援主力 | 每个机房 2~3 个 |
 | **ISO 文件放共享** | 需要时烧录 | 服务器上存一份 |
-| **deb 包** | 装在有桌面的 Linux 机器上直接用 | 服务器/教师机 |
+| **deb 包** | 装在有桌面的 Ubuntu/Debian 机器上直接用（**已预下载至 [`../../../offline-assets/tools/rescuezilla/rescuezilla_2.6.2-1_all.deb`](../../../offline-assets/tools/rescuezilla/)**） | 服务器/教师机 |
 
-### 1.1 形态一：U 盘（推荐）
+### 1.1 形态一：直接安装本仓库预下载的 `.deb` 包（校园网零 GitHub 依赖）
 
 ```bash
-# 下载官方 ISO
-cd /tmp
-wget https://github.com/rescuezilla/rescuezilla/releases/latest/download/rescuezilla_live_rolling_amd64.iso
+# 从国内 Gitee 克隆仓库后直接安装已预下载的 deb 包
+git clone https://gitee.com/AlanineKong/pxe.git /opt/pxe
+sudo apt update
+sudo apt install -y /opt/pxe/offline-assets/tools/rescuezilla/rescuezilla_2.6.2-1_all.deb
+```
+
+### 1.1b 形态二：U 盘启动版 ISO（>1.5 GB，走 SourceForge 非 GitHub 镜像下载）
+
+```bash
+# 完整 Live ISO 体积约 1.5 GB（超出 Git 仓库单文件限制），校园网无法连 GitHub 时可从 SourceForge 镜像页下载，
+# Windows 上直接用本仓库预下载的 offline-assets/tools/rufus/rufus-4.16p.exe 写入 U 盘：
+# https://sourceforge.net/projects/rescuezilla/files/
 
 # 写入 U 盘（Linux）——注意设备名，dd 会清空整个设备
 lsblk
-sudo dd if=rescuezilla_live_rolling_amd64.iso of=/dev/sdX bs=4M status=progress
+sudo dd if=rescuezilla-2.6.2-64bit.noble.iso of=/dev/sdX bs=4M status=progress
 sync
 ```
-
-Windows 上用 Rufus 或 balenaEtcher 写入。
 
 ### 1.2 形态二：ISO 存放于服务器
 
@@ -84,11 +91,11 @@ sudo apt install -f git-lfs git make sudo \
     xsltproc ccache libssl-dev
 ```
 
-### 2.2 拉取与构建
+### 2.2 拉取与构建（校园网直接用国内 Gitee 镜像仓库内的源码）
 
 ```bash
-git lfs clone https://github.com/rescuezilla/rescuezilla
-cd rescuezilla
+git clone https://gitee.com/AlanineKong/pxe.git
+cd pxe/rescuezilla
 git submodule init
 git submodule update --recursive
 

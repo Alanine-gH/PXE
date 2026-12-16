@@ -61,6 +61,18 @@
 *.xz binary
 *.iso binary
 *.img binary
+*.msi binary
+*.efi binary
+*.kpxe binary
+*.sig binary
+
+# 离线 GitHub 预下载资源包：默认全部按二进制原样入库，仅显式白名单文本元数据
+/offline-assets/** binary
+/offline-assets/**/*.md text
+/offline-assets/**/*.json text
+/offline-assets/**/*.sha256 text
+/offline-assets/**/SHA256SUM* text
+/offline-assets/**/*.ipxe text
 
 # 这些 LFS 资源在顶层集合仓库里作为普通二进制 Git 对象保存，
 # 以兼容不提供 Git LFS 的远端（例如当前 Gitee 仓库配置）。

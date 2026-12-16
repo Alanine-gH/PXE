@@ -48,6 +48,18 @@ if (isset($_POST['smartinstaller']) || isset($_GET['smartinstaller'])) {
     $filename = 'SmartInstaller.exe';
 }
 /**
+ * Local offline mirror of FOG Agent installers when GitHub is unreachable.
+ */
+if (isset($_POST['agentmsi']) || isset($_GET['agentmsi'])) {
+    $filename = 'fog-agent-x64.msi';
+}
+if (isset($_POST['agentexe']) || isset($_GET['agentexe'])) {
+    $filename = 'fog-agent-windows-amd64.exe';
+}
+if (isset($_POST['agentlinux']) || isset($_GET['agentlinux'])) {
+    $filename = 'fog-agent-linux-amd64';
+}
+/**
  * If the file doesn't exist exit the script.
  */
 if (isset($filename) && !file_exists($filename)) {

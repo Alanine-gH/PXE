@@ -102,6 +102,14 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 say "Fetching plugins ${pluginsVer}"
+offline_plugins_dir="${FOG_OFFLINE_ASSETS_DIR:-$root/../offline-assets/fog}/fog-plugins"
+if [[ -f "$offline_plugins_dir/$tarball" && -f "$offline_plugins_dir/$tarball.sha256" ]]; then
+    cp -f "$offline_plugins_dir/$tarball" "$tmp/$tarball" 2>/dev/null || true
+    cp -f "$offline_plugins_dir/$tarball.sha256" "$tmp/$tarball.sha256" 2>/dev/null || true
+    if (cd "$tmp" && sha256sum -c "$tarball.sha256" >/dev/null 2>&1); then
+        say "Using pre-downloaded offline plugins (${pluginsVer})"
+    fi
+fi
 # Verified by re-running sha256sum rather than trusting curl's exit code: a
 # truncated download and an HTTP error page both exit zero often enough to
 # matter, and unpacking either is worse than failing. --fail keeps an error

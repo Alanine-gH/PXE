@@ -1,5 +1,6 @@
 # 机房 Windows 10 PXE 开源批量部署工具选型与对比
 
+> **零基础手把手中文实操手册（从按下电源键讲起）**：直接阅读根目录 [`从零开始部署教程-从开机讲起.md`](./从零开始部署教程-从开机讲起.md)。
 > **本文件为选型主文档。** 各项目的详细说明与部署步骤见 [`docs/agents_index.md`](./docs/agents_index.md)。
 > 本次审计发现并修复的缺陷见 [`docs/bugfixes.md`](./docs/bugfixes.md)。
 

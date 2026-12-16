@@ -85,14 +85,15 @@ sudo apt install -y git lsb-release isolinux syslinux-utils xorriso
 
 ## 2. 制作 Clonezilla Live U 盘
 
-### 2.1 下载 ISO
+### 2.1 下载 ISO（官方非 GitHub 直连源，校园网可直接访问）
 
 ```bash
+# NCHC 官方稳定版直连镜像（无需访问 GitHub）
 cd /tmp
-wget https://github.com/clonezilla/clonezilla-live/releases/download/v3.1.3/clonezilla-live-3.1.3-amd64.iso
+wget https://free.nchc.org.tw/clonezilla-live/stable/clonezilla-live-3.3.5-7-amd64.iso
 ```
 
-> 版本跟随上游 release。本文档基于 `5.21.15` 源码系列，Live 3.1.x 均含 Lite Server 模式。
+> 若版本号更新，直接在浏览器打开 `https://free.nchc.org.tw/clonezilla-live/stable/` 下载其中的 `clonezilla-live-*-amd64.iso` 即可。
 
 ### 2.2 写入 U 盘（Linux）
 
@@ -107,7 +108,7 @@ sync
 
 ### 2.3 写入 U 盘（Windows）
 
-用 Rufus 或 balenaEtcher，选 "DD 模式" 写入（ISO 模式有些 U 盘启动兼容性差）。
+直接使用本仓库已预下载好的便携版 Rufus：[`../../../offline-assets/tools/rufus/rufus-4.16p.exe`](../../../offline-assets/tools/rufus/rufus-4.16p.exe)（无需连 GitHub 下载），弹窗时选 **"以 DD 镜像模式写入"**（ISO 模式有些 U 盘启动兼容性差）。
 
 ### 2.4 验证
 

@@ -3320,9 +3320,19 @@ inetProbe() {
 # plugin directories), so the output is advice plus $internet_ok, not an exit.
 # $internet_ok is what fetchipxeasset and prepipxe read to avoid re-attempting
 # a fetch that has already been shown to be unreachable.
+_fogOfflineAssetsDir() {
+    local d="${FOG_OFFLINE_ASSETS_DIR:-${workingdir%/}/../../offline-assets/fog}"
+    if [[ -d "$d" ]]; then
+        ( cd "$d" 2>/dev/null && pwd )
+        return 0
+    fi
+    return 1
+}
 checkInternetConnection() {
     dots "Testing internet connection"
     internet_ok=0
+    local offline_bundle=""
+    offline_bundle="$(_fogOfflineAssetsDir 2>/dev/null)" || offline_bundle=""
     local url host rc failhost="" failrc=0
     # Deduplicated because $ipxeurl is derived from $ipxegit and $pluginsurl
     # from $pluginsgit, so the stock configuration is one host probed once
@@ -3348,6 +3358,11 @@ checkInternetConnection() {
     if [[ -z $failhost ]]; then
         internet_ok=1
         echo "Done"
+        return 0
+    fi
+    if [[ -n $offline_bundle ]]; then
+        echo "Done (GitHub unreachable; using local offline-assets at ${offline_bundle})"
+        echo "offline-assets bundle detected at ${offline_bundle}; skipping GitHub failure notice." >> $error_log
         return 0
     fi
     echo "Failed"
@@ -3750,7 +3765,13 @@ configureUDPCast() {
     # Same flags and retries as bin/fetch-plugins.sh, and no -k: the checksum
     # comes down the same connection as the tarball. Five downloads, each one
     # checked: the check is at the top, so the loop runs six times.
-    local udpsum=1 udpcnt=0 udptries=5 udpwant="" udphave=""
+    local udpsum=1 udpcnt=0 udptries=5 udpwant="" udphave="" offlineDir=""
+    if offlineDir="$(_fogOfflineAssetsDir 2>/dev/null)" && \
+       [[ -f "${offlineDir}/udpcast/${udpsrcfile}" && -f "${offlineDir}/udpcast/${udpsrcfile}.sha256" ]]; then
+        mkdir -p "$udpsrcdir" >>$error_log 2>&1
+        cp -f "${offlineDir}/udpcast/${udpsrcfile}" "$udpcastsrc" >>$error_log 2>&1
+        cp -f "${offlineDir}/udpcast/${udpsrcfile}.sha256" "${udpcastsrc}.sha256" >>$error_log 2>&1
+    fi
     while [[ $udpsum -ne 0 && $udpcnt -le $udptries ]]; do
         udpsum=1
         if [[ -f $udpcastsrc && -f ${udpcastsrc}.sha256 ]]; then
@@ -4030,6 +4051,17 @@ prepareiPXEsource() {
         echo "Skipped (pre-placed sources)"
         return 0
     fi
+    local offlineDir="" ipxeSrcTar=""
+    if offlineDir="$(_fogOfflineAssetsDir 2>/dev/null)"; then
+        ipxeSrcTar="${offlineDir}/fog-ipxe/fog-ipxe-source-${ipxeVer}.tar.gz"
+        if [[ -f "$ipxeSrcTar" ]]; then
+            mkdir -p "$buildipxesrc" >>$error_log 2>&1
+            if tar -xzf "$ipxeSrcTar" --strip-components=1 -C "$buildipxesrc" >>$error_log 2>&1; then
+                echo "Done (from offline-assets)"
+                return 0
+            fi
+        fi
+    fi
     if ! git clone -q --branch "$ipxeVer" "$ipxegit" "$buildipxesrc" >>$error_log 2>&1; then
         # Guidance first: errorStat exits before returning unless $exitFail is
         # set, so anything printed after it is never seen.
@@ -4063,6 +4095,12 @@ fetchipxeasset() {
     tmpdir="$(_installerTmpDir)" || return 1
     local cwd="$(pwd)"
     cd "$tmpdir" || return 1
+    local offlineDir=""
+    if offlineDir="$(_fogOfflineAssetsDir 2>/dev/null)" && \
+       [[ -f "${offlineDir}/fog-ipxe/${tarball}" && -f "${offlineDir}/fog-ipxe/${tarball}.sha256" ]]; then
+        cp -f "${offlineDir}/fog-ipxe/${tarball}" "${tmpdir}/${tarball}" >>$error_log 2>&1
+        cp -f "${offlineDir}/fog-ipxe/${tarball}.sha256" "${tmpdir}/${tarball}.sha256" >>$error_log 2>&1
+    fi
     local checksum=1
     local cnt=0
     # Ten rounds of two timeout-less curls is the most expensive stall in the
@@ -18584,7 +18622,13 @@ downloadfiles() {
     # Bounded like every other fetch here. This one takes --max-time as well as
     # --connect-timeout because it is a few KB of JSON, not a tarball, so there
     # is no legitimate slow-link case for it to break.
-    fileversions=$(curl -sL --connect-timeout $inetConnectTimeout --max-time $inetMaxTime -H "Accept: application/vnd.github+json" "https://api.github.com/repos/FOGProject/fos/${fosRelease}" | jq '.tag_name, .body' | paste -sd '|')
+    local offlineDir=""
+    offlineDir="$(_fogOfflineAssetsDir 2>/dev/null)" || offlineDir=""
+    if [[ -n "$offlineDir" && -f "${offlineDir}/fos/fos-release.json" ]]; then
+        fileversions=$(jq '.tag_name, .body' "${offlineDir}/fos/fos-release.json" 2>>$error_log | paste -sd '|')
+    else
+        fileversions=$(curl -sL --connect-timeout $inetConnectTimeout --max-time $inetMaxTime -H "Accept: application/vnd.github+json" "https://api.github.com/repos/FOGProject/fos/${fosRelease}" | jq '.tag_name, .body' | paste -sd '|')
+    fi
     tag_name="$(echo $fileversions | awk -F'|' '{print $1}')"
     fileversion="$(echo $fileversions | awk -F'|' '{print $2}')"
     kern_version=$(echo -e $fileversion | sed -n 's/.*Linux kernel \([0-9.]*\).*/\1/p')
@@ -18623,10 +18667,24 @@ downloadfiles() {
         baseurl=$(dirname -- "$url")
         hashurl="${baseurl}/${hashfile}"
         # make sure we download the most recent hash file to start with
-        if [[ -f $hashfile && $isRelease -eq 0 ]]; then
+        if [[ -z "$offlineDir" && -f $hashfile && $isRelease -eq 0 ]]; then
             rm -f $hashfile
             curl -sSfOL --connect-timeout $inetConnectTimeout \
                 --speed-time 30 --speed-limit 1024 $hashurl >>$error_log 2>&1
+        fi
+        if [[ -n "$offlineDir" ]]; then
+            local offSub=""
+            for offSub in fos fog-client; do
+                if [[ -f "${offlineDir}/${offSub}/${hashfile}" ]]; then
+                    cp -f "${offlineDir}/${offSub}/${hashfile}" "./${hashfile}" >>$error_log 2>&1
+                    if [[ -f "${offlineDir}/${offSub}/${filename}" ]]; then
+                        cp -f "${offlineDir}/${offSub}/${filename}" "./${filename}" >>$error_log 2>&1
+                    elif [[ -f "${offlineDir}/${offSub}/${filename}.part00" ]]; then
+                        cat "${offlineDir}/${offSub}/${filename}.part"* > "./${filename}" 2>>$error_log
+                    fi
+                    break
+                fi
+            done
         fi
         # Eight URLs, ten rounds, two curls each: 160 connects, none of them
         # bounded, all of them silent under one "Downloading kernel, init and
@@ -18690,6 +18748,16 @@ downloadfiles() {
     attr -s tag_name -V $tag_name ${webdirdest}/service/ipxe/arm_init.cpio.gz >>$error_log 2>&1 || errorStat $?
     _stampFogSum ${webdirdest}/service/ipxe/arm_init.cpio.gz
     cp -vf ${copypath}FOGService.msi ${copypath}SmartInstaller.exe ${webdirdest}/client/ >>$error_log 2>&1
+    if [[ -n "$offlineDir" && -d "${offlineDir}/fog-agent" ]]; then
+        local agentMsi=""
+        for agentMsi in "${offlineDir}/fog-agent"/fog-agent-*-x64.msi; do
+            [[ -f "$agentMsi" ]] && cp -vf "$agentMsi" "${webdirdest}/client/fog-agent-x64.msi" >>$error_log 2>&1 && break
+        done
+        [[ -f "${offlineDir}/fog-agent/fog-agent-windows-amd64.exe" ]] && \
+            cp -vf "${offlineDir}/fog-agent/fog-agent-windows-amd64.exe" "${webdirdest}/client/fog-agent-windows-amd64.exe" >>$error_log 2>&1
+        [[ -f "${offlineDir}/fog-agent/fog-agent-linux-amd64" ]] && \
+            cp -vf "${offlineDir}/fog-agent/fog-agent-linux-amd64" "${webdirdest}/client/fog-agent-linux-amd64" >>$error_log 2>&1
+    fi
     errorStat $?
     cd "$cwd"
     _ensureSecureBootKeys

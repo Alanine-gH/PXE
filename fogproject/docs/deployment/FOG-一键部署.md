@@ -24,25 +24,28 @@
 
 ## 1. 一键安装（标准流程）
 
-### 1.1 获取源码
+### 1.1 获取源码（校园网免连 GitHub，直接从国内 Gitee 拉取含离线包完整版）
+
+> **校园网无需访问 GitHub**：本仓库已将 `installfog.sh` 安装所需的所有 GitHub 发行组件（`fog-ipxe`、`fog-plugins`、`udpcast`、`fos` 内核与 init、`fog-client`、`fog-agent`）提前下载到顶层 [`../../../offline-assets/fog/`](../../../offline-assets/README.md) 并同步至国内 Gitee，安装器会自动加载并做 SHA-256 校验。完整手把手步骤见 [`../../../从零开始部署教程-从开机讲起.md`](../../../从零开始部署教程-从开机讲起.md)。
 
 ```bash
-# 方式 A：git（推荐，便于后续升级）
+# 方式 A（校园网最推荐）：直接从国内 Gitee 克隆整个仓库（自带补丁 + 全套 GitHub 离线包）
 sudo -i
-cd /opt
-git clone --depth 1 -b stable https://github.com/FOGProject/fogproject.git
-cd fogproject
+git clone https://gitee.com/AlanineKong/pxe.git /opt/pxe
+cd /opt/pxe/fogproject
+```
 
-# 方式 B：压缩包
-cd /opt
-wget https://github.com/FOGProject/fogproject/archive/stable.tar.gz
-tar xzf stable.tar.gz && mv fogproject-stable fogproject && cd fogproject
+```powershell
+# 方式 B（服务器无外网）：在办公电脑 PowerShell 打包本地目录 SCP 上传到服务器
+tar --exclude=".git" --exclude="temp" --exclude=".vs" -czf "$env:TEMP\pxe-offline-full.tar.gz" -C "D:\projects\PXE" fogproject offline-assets
+scp "$env:TEMP\pxe-offline-full.tar.gz" <用户名>@10.20.30.10:/tmp/
+# 登录 Linux 服务器解压：sudo mkdir -p /opt/pxe && sudo tar -xzf /tmp/pxe-offline-full.tar.gz -C /opt/pxe
 ```
 
 ### 1.2 执行安装（机房 B 推荐参数）
 
 ```bash
-cd /opt/fogproject/bin
+cd /opt/pxe/fogproject/bin
 
 ./installfog.sh \
   --server-ip 10.20.30.10 \
@@ -111,15 +114,15 @@ Lab-A         (机房 A，~35 台)
 
 ### 2.2 录入主机（CSV 批量导入）
 
-格式见 [`docs/CSV_IMPORT_EXPORT.md`](../CSV_IMPORT_EXPORT.md)。最小可用格式：
+格式见 [`docs/CSV_IMPORT_EXPORT.md`](../CSV_IMPORT_EXPORT.md)。FOG 1.7.0 带表头（Headered）最小可用格式（注意首列必填 `primac`）：
 
 ```csv
-Name,MAC,Image,Group,Other Tags
-B101-PC01,00:11:22:33:44:01,Win10-LabB-Teaching,Lab-B-Zone1,
-B101-PC02,00:11:22:33:44:02,Win10-LabB-Teaching,Lab-B-Zone1,
+primac,name,imageID,associations
+00:11:22:33:44:01,B101-PC01,Win10-LabB-Teaching,groups:Lab-B-Zone1
+00:11:22:33:44:02,B101-PC02,Win10-LabB-Teaching,groups:Lab-B-Zone1
 ```
 
-导入路径：Web 后台 → FOG Settings → CSV Import → 选择类型（Host）→ 上传。
+导入路径：Web 后台左侧 → **Hosts（主机）** → **Import Hosts（导入主机）** → 勾选 `First row is a header` → 上传。
 
 **关键点：**
 - MAC 必须**提前录入**，否则 FOG 无法在客户端请求时匹配到主机。
@@ -140,17 +143,17 @@ B101-PC02,00:11:22:33:44:02,Win10-LabB-Teaching,Lab-B-Zone1,
 ### 2.4 准备异构硬件的驱动包
 
 ```
-FOG 服务器：/images/drivers/<机型>/win10/x64/
+FOG 服务器：/images/drivers/<清理特殊字符并转小写的机型代号>/
 ```
 
-目录下的驱动要来自**机型厂商官网**，按机型分开放。
+目录下的驱动要来自**机型厂商官网**（解压为含 `.inf` 的目录），按机型分开放。
 
-启用 **Postdownload 脚本**（在镜像的 Postdownload 区），内容要点：
+启用 **Post-download 脚本**（FOG 1.7.0 已将脚本库收归 `/opt/fog/fos-scripts/`，直接在 Web 后台左侧点击 **`Post-download Scripts`** 打开 `fog.postdownload` 编辑保存即可；兼容多播自动挂载 `/images` 与 NVMe/SATA 自动寻盘的**完整生产脚本**见 [`../../../从零开始部署教程-从开机讲起.md`](../../../从零开始部署教程-从开机讲起.md) 第五阶段）：
 
 ```bash
-# 伪代码：通过 dmidecode 取机型，拷对应驱动到目标机
-DMI_MODEL=$(dmidecode -s system-product-name | tr 'A-Z' 'a-z' | tr -d ' ')
-cp -r "/images/drivers/$DMI_MODEL/win10/x64/"* /mnt/target/c/Drivers/
+# 核心逻辑示意（完整生产可用脚本请直接复制根目录《从零开始部署教程-从开机讲起.md》阶段五）
+CLEAN_MODEL="$(dmidecode -s system-product-name 2>/dev/null | tr -cd 'A-Za-z0-9_-' | tr 'A-Z' 'a-z')"
+# 挂载 /images（多播下需显式挂载）与目标机 Windows NTFS 分区后，拷贝 /images/drivers/$CLEAN_MODEL/ 到 C:\Drivers
 ```
 
 目标机首次开机的 `SetupComplete.cmd` 里调用：

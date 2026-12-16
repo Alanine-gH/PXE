@@ -102,9 +102,25 @@ class ClientManagement extends FOGPage
         echo '</p>';
         echo '</div>';
         echo '<div class="card-body">';
-        echo '<a class="btn btn-primary" href="https://github.com/FOGProject/fog-agent/releases/latest"'
+        $clientDir = dirname(__DIR__, 2) . '/client';
+        if (is_readable($clientDir . '/fog-agent-x64.msi')) {
+            echo '<a class="btn btn-primary me-2" href="' . $url . '?agentmsi">'
+                . _('Download FOG Agent (Windows x64 MSI - Local Server)')
+                . '</a>';
+        }
+        if (is_readable($clientDir . '/fog-agent-windows-amd64.exe')) {
+            echo '<a class="btn btn-outline-primary me-2" href="' . $url . '?agentexe">'
+                . _('Windows x64 EXE (Local)')
+                . '</a>';
+        }
+        if (is_readable($clientDir . '/fog-agent-linux-amd64')) {
+            echo '<a class="btn btn-outline-secondary me-2" href="' . $url . '?agentlinux">'
+                . _('Linux amd64 (Local)')
+                . '</a>';
+        }
+        echo '<a class="btn btn-outline-secondary" href="https://github.com/FOGProject/fog-agent/releases/latest"'
             . ' target="_blank" rel="noopener noreferrer">';
-        echo _('Download the FOG Agent');
+        echo _('Download the FOG Agent (GitHub)');
         echo '</a>';
         echo '<h5 class="mt-4">';
         echo _('Windows: silent MSI install');

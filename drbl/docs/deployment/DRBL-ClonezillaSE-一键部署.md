@@ -63,19 +63,18 @@ sudo apt update
 sudo apt install -y drbl clonezilla
 ```
 
-### 2.2 源码构建
+### 2.2 源码构建（校园网直接从国内 Gitee 同步仓库获取本仓库已修复版源码）
 
 ```bash
-# DRBL
 cd /opt
-git clone --depth 1 https://github.com/OpenVPN/drbl.git drbl
-cd drbl
+git clone https://gitee.com/AlanineKong/pxe.git pxe
+
+# DRBL（含 8 处本地缺陷修复补丁）
+cd /opt/pxe/drbl
 sudo make deb && sudo dpkg -i ../drbl_*.deb
 
-# Clonezilla
-cd /opt
-git clone --depth 1 https://github.com/clonezilla/clonezilla.git clonezilla
-cd clonezilla
+# Clonezilla（含 5 处本地缺陷修复补丁）
+cd /opt/pxe/clonezilla
 sudo make deb && sudo dpkg -i ../clonezilla_*.deb
 ```
 
